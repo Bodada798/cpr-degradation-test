@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
+import { batchSummary, candyOutcome, newRunId, recordOutcome, type Outcome } from './runFeedback'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
 import { ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
@@ -18,6 +19,7 @@ function selectTab(name: string) {
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
+const refreshError = ref('')
 const notice = ref('')
 const model = ref('gpt-6.1-sol')
 const effort = ref('low')
@@ -63,8 +65,13 @@ function time(value?:string|number) {
 }
 const toggle = (ids:string[],id:string) => ids.includes(id)?ids.filter(v=>v!==id):[...ids,id]
 
-async function refresh(initial=false) {
-  if (loading.value) return
+let pendingRefresh: Promise<Snapshot | undefined> | undefined
+async function refresh(initial = false, afterWrite = false) {
+  // A poll started before a test finished cannot confirm that test's result.
+  if (afterWrite && pendingRefresh) await pendingRefresh
+  return pendingRefresh ??= fetchSnapshot(initial).finally(() => { pendingRefresh = undefined })
+}
+async function fetchSnapshot(initial: boolean) {
   loading.value=true
   try {
     const next=await request<Snapshot>('snapshot')
@@ -84,8 +91,10 @@ async function refresh(initial=false) {
       effort.value=next.settings.effort
       if (next.settings.pelican_variant) variant.value = next.settings.pelican_variant
     }
-    error.value=''
-  } catch(e){error.value=(e as Error).message} finally{loading.value=false}
+    refreshError.value = ''
+    return next
+  } catch (e) { refreshError.value = (e as Error).message }
+  finally { loading.value = false }
 }
 async function loadModels(id: string) {
   if (!id || pending.has(id)) return
@@ -107,25 +116,15 @@ watch(tab, value => {
   relay.value?.refresh()
 })
 function reload() {
+  error.value = notice.value = ''
   void refresh()
   void loadModels(activeKey.value)
   if (tab.value === 'settings') relay.value?.refresh()
 }
-async function run(a:Account) {
-  busy.value.push(a.account_id);error.value=''
-  try{await request('run',{account_id:a.account_id,client_key_id:key.value,model:model.value,effort:effort.value,runs:Number(runs.value),run_id:crypto.randomUUID()})}
-  catch(e){error.value=(e as Error).message}
-  finally{busy.value=busy.value.filter(id=>id!==a.account_id);await refresh()}
-}
-async function runBatch(){
-  batch.value=true;stopBatch.value=false;notice.value=''
-  try{for(const a of accounts.value.filter(a=>a.enabled && (!selected.value.length || selected.value.includes(a.account_id)))){if(stopBatch.value)break;if(!busyAccount(a))await run(a)}}
-  finally{batch.value=false;notice.value=stopBatch.value?'已停止后续测试':'批量测试已完成'}
-}
 async function save() {
   if (!snapshot.value) return
   saving.value = true
-  error.value = ''
+  error.value = notice.value = ''
   try {
     const value = { ...draft }
     const result = await request<{version:number}>('settings',{expected_version:draftRevision.value,value})
@@ -137,12 +136,12 @@ async function save() {
   } catch (e) { error.value = (e as Error).message }
   finally { saving.value = false }
 }
-async function inspect(a:Account){try{await request('account',{account_id:a.account_id,expected_version:a.version,enabled:a.state.inspection_enabled===false});await refresh()}catch(e){error.value=(e as Error).message}}
+async function inspect(a:Account){error.value = notice.value = '';try{await request('account',{account_id:a.account_id,expected_version:a.version,enabled:a.state.inspection_enabled===false});await refresh()}catch(e){error.value=(e as Error).message}}
 let timer:ReturnType<typeof setInterval>
 onMounted(()=>{void refresh(true);timer=setInterval(()=>{if(!document.hidden)void refresh()},5000)})
 onUnmounted(()=>clearInterval(timer))
 
-// Display-only state. All requests and execution functions above are unchanged.
+// Account list and history display state.
 const enabledOnly = ref(false)
 const masked = ref(false)
 const answerExpanded = ref<string[]>([])
@@ -215,32 +214,6 @@ function selectAllAudio(checked: boolean) {
   const ids = selectableAccounts.value.map(a => a.account_id)
   auSelected.value = checked ? [...new Set([...auSelected.value, ...ids])] : auSelected.value.filter(id => !ids.includes(id))
 }
-async function runAudio(a: Account) {
-  if (busyAccount(a)) return
-  busy.value.push(a.account_id)
-  error.value = ''
-  try {
-    await request('audio-run', { account_id: a.account_id, client_key_id: key.value, run_id: crypto.randomUUID() })
-  } catch (e) { error.value = (e as Error).message }
-  finally {
-    busy.value = busy.value.filter(id => id !== a.account_id)
-    await refresh()
-  }
-}
-async function runAudioBatch() {
-  auBatch.value = true
-  auStop.value = false
-  notice.value = ''
-  try {
-    for (const a of auTargets.value) {
-      if (auStop.value) break
-      if (!busyAccount(a)) await runAudio(a)
-    }
-  } finally {
-    auBatch.value = false
-    notice.value = auStop.value ? '已停止后续音频快检' : '批量音频快检已完成'
-  }
-}
 
 const variant = ref('original')
 const plSelected = ref<string[]>([])
@@ -286,47 +259,74 @@ function openPelican(anchor: HTMLElement, account: Account, result: PelicanResul
   dialog.showModal()
 }
 
-async function runPelican(a: Account) {
-  if (busyAccount(a) || clearing.value) return false
-  busy.value.push(a.account_id)
-  let failure = ''
-  let ok = false
-  try {
-    await request('pelican-run', { account_id:a.account_id, client_key_id:key.value,
-      model:model.value.trim(), effort:effort.value, variant:variant.value, run_id:crypto.randomUUID(), async:true })
-    a.pelican_running = true
-    ok = true
-  } catch (e) { failure = (e as Error).message }
-  finally {
-    busy.value = busy.value.filter(id => id !== a.account_id)
-    await refresh()
-    if (failure) error.value = failure
+async function testAccount(mode: InspectionMode, a: Account): Promise<Outcome> {
+  if (busyAccount(a) || !a.enabled || (mode === 'pelican' && clearing.value)) {
+    return { kind: 'skipped', reason: '账号正忙或已停用。' }
   }
-  return ok
+  busy.value.push(a.account_id)
+  try {
+    const run_id = newRunId()
+    const common = { account_id: a.account_id, client_key_id: key.value, run_id }
+    if (mode === 'candy') {
+      const count = Number(runs.value)
+      await request('run', { ...common, model: model.value, effort: effort.value, runs: count })
+      const latest = await refresh(false, true)
+      const account = latest?.accounts.find(item => item.account_id === a.account_id)
+      return candyOutcome(account?.state.results, run_id, count)
+    }
+    if (mode === 'audio') {
+      const reply = await request<{ record?: AudioResult }>('audio-run', common)
+      await refresh(false, true)
+      return recordOutcome(reply.record)
+    }
+    const reply = await request<{ queued?: boolean; record?: PelicanResult }>('pelican-run', {
+      ...common, model: model.value.trim(), effort: effort.value, variant: variant.value, async: true,
+    })
+    if (reply.queued) a.pelican_running = true
+    await refresh(false, true)
+    return reply.queued ? { kind: 'queued' } : recordOutcome(reply.record)
+  } catch (e) {
+    return { kind: 'failed', reason: e instanceof Error ? e.message : '测试请求失败，请检查宿主日志。' }
+  } finally {
+    busy.value = busy.value.filter(id => id !== a.account_id)
+  }
 }
 
-async function runPelicanBatch() {
-  plBatch.value = true
-  plStop.value = false
-  let queued = 0
+async function runSingle(mode: InspectionMode, a: Account) {
+  error.value = notice.value = ''
+  const outcome = await testAccount(mode, a)
+  if (outcome.reason) error.value = outcome.reason
+}
+
+async function runBatch(mode: InspectionMode) {
+  const { active, stop, targets, label } = {
+    candy: { active: batch, stop: stopBatch, targets: selectableAccounts.value.filter(a =>
+      !selected.value.length || selected.value.includes(a.account_id)), label: '批量糖果测试' },
+    audio: { active: auBatch, stop: auStop, targets: auTargets.value, label: '批量音频快检' },
+    pelican: { active: plBatch, stop: plStop, targets: plTargets.value, label: '批量鹈鹕测试' },
+  }[mode]
+  if (active.value) return
+  active.value = true
+  stop.value = false
+  error.value = notice.value = ''
+  const outcomes: Outcome[] = []
   try {
-    for (const account of plTargets.value) {
-      if (plStop.value) break
-      if (busyAccount(account)) continue
-      if (await runPelican(account)) queued++
+    for (const target of targets) {
+      if (stop.value) break
+      const account = snapshot.value?.accounts.find(a => a.account_id === target.account_id)
+      outcomes.push(account ? await testAccount(mode, account) : { kind: 'skipped' })
     }
+    const summary = batchSummary(label, outcomes, targets.length - outcomes.length)
+    if (summary.ok) notice.value = summary.text
+    else error.value = summary.text
   } finally {
-    plBatch.value = false
-    notice.value = plStop.value
-      ? `已停止提交，已加入后台队列 ${queued} 个账户`
-      : queued
-        ? `已提交 ${queued} 个账户进入后台鹈鹕测试队列，完成后将自动刷新结果`
-        : '没有可提交的账户'
+    active.value = false
   }
 }
 
 async function clearPelicans() {
   clearDialog.value?.close()
+  error.value = notice.value = ''
   clearing.value = true
   try {
     await request('pelican-clear', {})
@@ -354,7 +354,8 @@ onUpdated(() => {
         </div>
         <div class="page-actions"><button id="refresh" type="button" aria-label="刷新账户和模型" title="刷新账户和模型" :aria-busy="loading" :disabled="loading" @click="reload"><UiIcon name="refresh" /></button></div>
       </div>
-      <div v-if="error" class="global-flash" role="alert"><UiIcon name="alert" /><span class="notice-message">{{ error }}</span><button class="notice-close" aria-label="隐藏错误提示" @click="error=''">×</button></div>
+      <div v-if="refreshError" class="global-flash" data-tone="error" role="alert">读取账号和历史失败：{{ refreshError }}</div>
+      <div v-if="error" class="global-flash" data-tone="warning" role="alert"><UiIcon name="alert" /><span class="notice-message">{{ error }}</span><button class="notice-close" aria-label="隐藏错误提示" @click="error=''">×</button></div>
       <div v-if="notice" class="global-flash success" role="status"><UiIcon name="check-circle" /><span class="notice-message">{{ notice }}</span><button class="notice-close" aria-label="隐藏提示" @click="notice=''">×</button></div>
       <div v-if="modelErrors[activeKey]" class="global-flash" role="alert">{{ modelErrors[activeKey] }}</div>
       <div v-if="!snapshot" class="card empty" role="status">{{ loading ? '正在读取账号与历史…' : '账户数据尚未加载，请点击刷新' }}</div>
@@ -366,7 +367,7 @@ onUpdated(() => {
             <div class="problem-body"><pre class="mono"><code>{{ snapshot.prompt }}</code></pre></div>
           </details>
         </div>
-        <form id="toolbar" class="card toolbar" @submit.prevent="runBatch">
+        <form id="toolbar" class="card toolbar" @submit.prevent="runBatch('candy')">
           <label class="field"><span class="field-label">分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="账户分组" :disabled="batch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
           <ModelPicker v-model="model" label="测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
           <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" :disabled="batch" aria-label="推理强度"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
@@ -400,7 +401,7 @@ onUpdated(() => {
               <div class="row-meta" :class="{untested:!last(a)}"><div class="rate"><b class="mono">{{ rate(a) }}</b><small v-if="graded(a).length" class="mono">{{ graded(a).filter(r=>r.ok).length }}/{{ graded(a).length }}</small></div><div class="marks" aria-label="最近 20 次测试"><button v-for="r in a.state.results" :key="answerId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === answerId(a,r) ? 'active-result-details' : undefined"
                 @mouseenter="showTip($event,a,r)" @mouseleave="hideTip"
                 @focus="showTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+resultLabel(r)" @click.stop="expanded.includes(a.account_id) || (expanded=toggle(expanded,a.account_id))"><UiIcon :name="resultIcon(r)" class="mark" :class="[resultKind(r),{dim:!scopedResult(r)}]" /></button></div><label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label><div class="inspection-cell" @click.stop><label class="switch" :title="'下次巡检 '+time(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div></div>
-              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch" @click.stop="run(a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
+              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch" @click.stop="runSingle('candy', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
             </div>
             <section v-if="expanded.includes(a.account_id)" :id="'history-'+a.account_id" class="history-panel"><div class="history-title">历史记录 <span class="meta">下次巡检 {{ time(a.next_inspection_at_ms) }}</span></div><div class="result-history"><div v-if="!history(a).length" class="none">暂无测试记录</div><article v-for="r in history(a)" :key="answerId(a,r)" class="history-card"><div class="history-card-head record-meta"><div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div><span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric">输入 {{ r.input_tokens ?? '—' }}</span><span class="metric">输出 {{ r.output_tokens ?? '—' }}</span><span class="metric">推理 {{ r.reasoning_tokens ?? '—' }}</span></span></div><div class="history-card-body"><div class="answer" :class="{expanded:answerExpanded.includes(answerId(a,r))}"><span class="verdict" :class="resultKind(r)"><UiIcon :name="resultIcon(r)" />{{ resultLabel(r) }}</span><button class="answer-toggle" type="button" :aria-expanded="answerExpanded.includes(answerId(a,r))" @click="answerExpanded=toggle(answerExpanded,answerId(a,r))"><UiIcon name="chevron-right" class="chev" />{{ answerExpanded.includes(answerId(a,r)) ? '收起' : '展开' }}</button><div class="answer-content" :class="r.error ? 'error' : 'markdown'"><template v-if="r.error">{{ r.error }}</template><ZMarkdown v-else :source="r.answer || ''" /></div></div></div></article></div></section>
           </article>
@@ -413,7 +414,7 @@ onUpdated(() => {
             <div class="problem-body"><pre class="mono"><code>{{ snapshot.pelican_variants.find(v => v.id === variant)?.prompt }}</code></pre></div>
           </details>
         </div>
-        <form id="pl-toolbar" class="card toolbar" @submit.prevent="runPelicanBatch">
+        <form id="pl-toolbar" class="card toolbar" @submit.prevent="runBatch('pelican')">
           <label class="field"><span class="field-label">分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="账户分组" :disabled="plBatch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
           <ModelPicker v-model="model" label="鹈鹕测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
           <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" aria-label="推理强度" :disabled="plBatch"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
@@ -469,7 +470,7 @@ onUpdated(() => {
                 <span v-else class="none">—</span>
                 <label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label>
               </div>
-              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || plBatch || clearing" @click.stop="runPelican(a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
+              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || plBatch || clearing" @click.stop="runSingle('pelican', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
             </div>
             <section v-if="plExpanded.includes(a.account_id)" :id="'pl-history-'+a.account_id" class="history-panel">
               <div class="history-title">鹈鹕历史记录</div>
@@ -503,7 +504,7 @@ onUpdated(() => {
         <div class="panel-intro">
           <p>发送 0.5 秒 440Hz 合成 WAV 探测音频（A1 · 固定请求 <b class="mono">{{ audioModel }}</b> / <b class="mono">low</b>）。上游明确返回 <b class="mono">400 · invalid_value · input</b> 不支持音频时直接判定降智；完整完成则判定音频已接受；其余错误或不完整响应记为无法判断。</p>
         </div>
-        <form id="audio-toolbar" class="card toolbar" @submit.prevent="runAudioBatch">
+        <form id="audio-toolbar" class="card toolbar" @submit.prevent="runBatch('audio')">
           <label class="field"><span class="field-label">分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="账户分组" :disabled="auBatch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
           <label class="field"><span class="field-label">探测模型（固定）</span><input class="mono" :value="audioModel + ' / low'" readonly aria-label="探测模型" /></label>
           <label class="field"><span class="field-label">样本规格</span><input class="mono" value="audio-A1 · 0.5s WAV" readonly aria-label="样本规格" /></label>
@@ -562,7 +563,7 @@ onUpdated(() => {
                 <label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label>
                 <div class="inspection-cell" @click.stop><label class="switch" :title="'下次巡检 '+time(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div>
               </div>
-              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || auBatch" @click.stop="runAudio(a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'audio'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '快检中' : '快检' }}</button>
+              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || auBatch" @click.stop="runSingle('audio', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'audio'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '快检中' : '快检' }}</button>
             </div>
             <section v-if="auExpanded.includes(a.account_id)" :id="'audio-history-'+a.account_id" class="history-panel">
               <div class="history-title">音频快检历史 <span class="meta">下次巡检 {{ time(a.next_inspection_at_ms) }}</span></div>
@@ -584,8 +585,8 @@ onUpdated(() => {
         </section>
       </section>
       <section v-if="snapshot" v-show="tab==='settings'" id="settings-panel" role="tabpanel" aria-labelledby="tab-settings">
-        <div class="panel-intro"><p>中转服务与自动巡检共用同一套时间段（北京时间），暂停与恢复时间每日在基准值 ±30 分钟内随机浮动。</p></div>
-        <RelayHours v-if="relayMounted" ref="relay" class="relay-card" @updated="refresh()" />
+        <div class="panel-intro"><p>中转网关为可选服务，手动测试无需接入。以下时间均为北京时间。</p></div>
+        <RelayHours v-if="relayMounted" ref="relay" class="relay-card" :fallback="snapshot.settings" @updated="refresh()" />
         <form class="settings-form" @submit.prevent="save">
           <section class="card settings-card"><div class="settings-card-header"><h2>自动巡检</h2><label class="switch"><input v-model="draft.enabled" type="checkbox" role="switch" aria-label="自动巡检" /><span>{{ draft.enabled ? '已开启' : '已关闭' }}</span></label></div><div class="settings-card-body settings-grid">
             <div class="field settings-span">
@@ -599,7 +600,7 @@ onUpdated(() => {
                 <template v-else>使用音频快检自动巡检：固定向 <b class="mono">{{ audioModel }}</b> 发送单次 0.5 秒 A1 WAV 音频（low 推理，不重试）。上游明确返回 400 不支持音频即标记降级，完整完成标记正常，其余异常不判降级。</template>
               </p>
             </div>
-            <p class="settings-note settings-span">巡检时间段与上方「中转服务时间段」保持完全一致：中转开放时段允许自动巡检，中转暂停时段（含每日 ±30 分钟随机浮动）自动停止发起新检测。</p>
+            <p class="settings-note settings-span">自动巡检优先使用中转网关的开放时段。无法读取网关时，使用插件的备用巡检时段。</p>
             <label class="field"><span>最短等待（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required aria-label="最短等待分钟" /></label><label class="field"><span>最长等待（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required aria-label="最长等待分钟" /></label>
             <label v-if="draft.inspection_mode === 'candy'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
             <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>鹈鹕测试版本</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检鹈鹕版本"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>

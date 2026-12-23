@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { request } from './api'
+import { request, type Settings } from './api'
 import UiIcon from './UiIcon.vue'
 
 interface Hours {
@@ -15,6 +15,7 @@ interface Hours {
   paused_now?: boolean
 }
 
+const props = defineProps<{ fallback: Pick<Settings, 'inspection_start' | 'inspection_end'> }>()
 const emit = defineEmits<{ updated: [] }>()
 const DAY_MINUTES = 24 * 60
 const current = ref<Hours>()
@@ -30,6 +31,14 @@ function toMinutes(hhmm?: string): number | null {
 }
 
 const jitter = computed(() => draft.value?.jitter_minutes ?? current.value?.jitter_minutes ?? 30)
+
+// This is the plugin fallback, not a claim about the gateway's current state.
+const fallbackWindow = computed(() => {
+  const { inspection_start: start, inspection_end: end } = props.fallback
+  if (toMinutes(start) === null || toMinutes(end) === null || start === end) return '全天'
+  return start + ' 至' + (start > end ? '次日 ' : ' ') + end + '（起止时间每日各浮动 ±30 分钟）'
+})
+const optionalGatewayMissing = computed(() => !current.value && error.value.startsWith('无法连接中转网关'))
 
 const changed = computed(() => {
   if (!draft.value || !current.value) return false
@@ -104,7 +113,7 @@ defineExpose({ refresh: () => { if (!changed.value) void sync() } })
 <template>
   <form class="card settings-card" @submit.prevent="sync(true)">
     <div class="settings-card-header">
-      <h2>中转服务时间段</h2>
+      <h2>中转服务时间段（可选）</h2>
       <label v-if="draft" class="switch">
         <input v-model="draft.enabled" type="checkbox" role="switch" aria-label="定时暂停中转" :disabled="busy" />
         <span>{{ draft.enabled ? '定时暂停' : '全天开放' }}</span>
@@ -112,7 +121,7 @@ defineExpose({ refresh: () => { if (!changed.value) void sync() } })
     </div>
     <div class="settings-card-body settings-grid">
       <p v-if="current" class="settings-span" style="margin:0" role="status">
-        {{ saved && !changed ? '已保存 · ' : '' }}当前生效（北京时间）：<b>{{ summary(current) }}</b>
+        {{ saved && !changed ? '已保存 · ' : '' }}{{ error || busy ? '上次读取' : '当前生效' }}（北京时间）：<b>{{ summary(current) }}</b>
         <template v-if="current.enabled && effectiveSummary(current)">
           <br /><span class="meta">本周期实际随机时段：<b>{{ effectiveSummary(current) }}</b></span>
         </template>
@@ -130,7 +139,14 @@ defineExpose({ refresh: () => { if (!changed.value) void sync() } })
           开启定时暂停后，每天的暂停与恢复时间会在基准值的 <b>±{{ jitter }} 分钟</b> 内自动随机浮动；该时间段同时作用于中转网关 API 请求和下方的自动巡检（暂停时段内断开中转连接且不发起自动巡检）。
         </p>
       </template>
-      <p v-if="error" role="alert" class="settings-span detail-warning">{{ error }}</p>
+      <div v-if="optionalGatewayMissing" class="settings-span settings-note" role="status">
+        未连接中转网关。启用自动巡检后，插件使用备用时段：<b>{{ fallbackWindow }}</b>。
+        <details>
+          <summary>已部署网关但无法连接？</summary>
+          请检查网关服务、插件进程的 CPR_RELAY_SOCKET 路径和访问权限；使用容器时还需挂载控制套接字。
+        </details>
+      </div>
+      <p v-else-if="error" role="alert" class="settings-span detail-warning">{{ error }}</p>
       <div class="settings-span settings-save">
         <span v-if="busy" class="meta">{{ changed ? '正在保存…' : '正在读取…' }}</span>
         <button v-if="error || changed" type="button" class="btn ghost" :disabled="busy" @click="sync()">{{ changed ? '放弃修改并重读' : '重新读取' }}</button>
