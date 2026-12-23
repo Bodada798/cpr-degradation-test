@@ -1,32 +1,63 @@
-# 降智测试 · Codex Proxy RS
+<p align="center">
+  <img src="docs/images/mark.svg" width="80" height="80" alt="">
+</p>
+<h1 align="center">Codex 降智测试</h1>
+<p align="center">
+  在 <a href="https://github.com/zyycn/codex-proxy-rs">Codex Proxy RS</a> 里对比多个账号的答题表现、绘图效果和音频支持情况。
+</p>
+<p align="center">
+  <a href="#从源码安装">从源码安装</a> ·
+  <a href="#第一次测试">第一次测试</a> ·
+  <a href="#如何判读">如何判读</a> ·
+  <a href="#自动巡检">自动巡检</a> ·
+  <a href="#可选网关">可选网关</a>
+</p>
 
-在 Codex Proxy RS 的插件管理页中，按账号手动测试、批量测试或定时巡检。插件通过宿主 SDK 列出账号、选择客户端 Key、调用模型和保存历史，无需把上游密钥写进仓库。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/candy-dark.png">
+  <img src="docs/images/candy-light.png" width="100%" alt="糖果测试界面：同一模型和推理强度下，三个示例账号的正确率分别为 92%、55% 和 100%，可查看逐次记录。">
+</picture>
 
-| 检测方式 | 观察什么 | 如何解读 |
-| --- | --- | --- |
-| 糖果题 | 固定题目的回答 | 检查独立数字 `21`，请求失败不算答错。 |
-| 鹈鹕绘图 | 生成的 SVG / HTML | 在沙箱中预览，人工对比画面；不自动给画质打分。 |
-| 音频快检 | 0.5 秒合成 WAV 探测 | 区分接受输入、明确拒收与无法判断。 |
+<p align="center"><sub>插件界面预览 · 账号、时间和结果均为模拟数据，不代表模型评测结论。</sub></p>
 
-单次结果不能证明模型身份或能力变化。巡检默认关闭；实际测试会消耗所选账号的额度。管理页面可能显示账号名称、邮箱及历史回答，请限制访问权限。
+## 如何判读
 
-## 构建与测试
+| 模式 | 测试内容 | 结果怎么看 |
+| :--- | :--- | :--- |
+| 🍬 **糖果** | 用固定题目比较不同账号的回答 | 回答中出现独立数字 `21` 即算答对；`21个` 算，`121` 不算。不检查推理过程。 |
+| 🪶 **鹈鹕** | 让模型生成骑自行车的鹈鹕，保存 HTML 或 SVG | 在沙箱里对比画面细节和动作。生成成功不等于画得好，插件不自动打分。 |
+| 🎧 **音频快检** | 向固定模型发送 0.5 秒合成 WAV 音频 | 区分接受、明确拒收和无法判断。只有匹配特定 HTTP 400 错误时才判为不支持音频。 |
 
-插件版本 **1.1.4**。宿主约束以 [plugin.json](plugin.json) 为准（`>=3.66.1-rc.2, <4.0.0`）。此副本使用独立插件 ID `community.degradation-test`，不会自动接管其他发布者的实例和历史。
+**为什么截图里的 `demo-beta` 有 12 条记录，正确率却是 6/11？** 其中一次请求出错。糖果页按账号保留最近 20 条记录，只统计当前模型和推理强度下已完成、未出错且未跳过的回答。图中 6 次答对、5 次答错，所以显示 55%。
 
-以下命令以 Linux 本机构建为例，使用 Rust 1.99.1 或更新版本、Node.js 24 和 pnpm 11。后端依赖固定到 [公开版 SDK](https://github.com/zyycn/codex-proxy-rs/tree/6481662f93f88dc9afe699d9507b7df8c063b11c/backend/crates/gateway-plugin/sdk)，无需本地 SDK 目录。
+> [!NOTE]
+> 单次答错或拒收音频不能证明模型被替换。比较账号时，先固定模型和推理强度，再展开历史检查回答、耗时和 Token 用量。
+
+## 从源码安装
+
+| 项目 | 要求 |
+| :--- | :--- |
+| 插件 | `community.degradation-test` · **v1.1.4**，不自动继承其他发布者的实例或历史 |
+| 宿主 | Codex Proxy RS `>=3.66.1-rc.2, <4.0.0`，见 [plugin.json](plugin.json) |
+| 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.66.0/backend/apps/plugin-cli) |
+
+**1. 获取源码并构建前端。** 管理页依赖宿主提供的 `window.codexProxyPlugin`，不能作为独立网站使用。
 
 ```sh
-cd frontend
-pnpm install --frozen-lockfile
-pnpm build
-cd ../backend
-cargo test --locked
-cargo build --release --locked
-cd ..
+git clone https://github.com/Bodada798/cpr-degradation-test.git
+cd cpr-degradation-test
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend run build
 ```
 
-按照 [上游 CLI 文档](https://github.com/zyycn/codex-proxy-rs/tree/v3.66.0/backend/apps/plugin-cli) 安装 `cpr-plugin`。从项目根目录运行：
+**2. 测试并构建后端。** [Cargo.toml](backend/Cargo.toml) 已锁定[上游 SDK 版本](https://github.com/zyycn/codex-proxy-rs/tree/6481662f93f88dc9afe699d9507b7df8c063b11c/backend/crates/gateway-plugin/sdk)，不需要另外复制 SDK 目录。
+
+```sh
+cargo test --manifest-path backend/Cargo.toml --locked
+cargo build --manifest-path backend/Cargo.toml --release --locked
+```
+
+**3. 打包并安装。** 以下命令从仓库根目录运行，构建机与宿主须使用相同的系统与架构。将 `dist/` 中生成的安装包导入宿主的插件管理页，然后启用插件。
 
 ```sh
 cpr-plugin package \
@@ -37,19 +68,50 @@ cpr-plugin package \
   --output-dir dist
 ```
 
-将生成的安装包导入宿主，选择已启用的客户端 Key 和可用模型，先手动测试一个账号。目标架构须与运行宿主一致。前端依赖宿主的 `window.codexProxyPlugin` 桥接接口，不是可独立运行的网站。
+## 第一次测试
 
-## 可选：中转服务时间段
+1. 在宿主的账号管理页确认至少有一个已启用的 OpenAI 账号，并检查该账号绑定的代理。
+2. 打开 **降智测试 → 糖果**，选择客户端 Key、测试模型和推理强度，将「每账户次数」设为 **1**。
+3. 点击某个账号右侧的 **测试**。完成后点击账号名称，查看原始回答和逐次记录。
 
-[gateway.py](gateway.py) 是独立的本机网关，不会随插件安装。它按北京时间控制 API 服务窗口，并通过 Unix 套接字与插件同步时段。未连接网关时，时段管理会提示不可用，巡检使用插件自身的备用时间设置。测试网关可在带时区数据的 Linux、Python 3.12 下执行 `python3 test_gateway.py`，仅使用回环连接和临时文件。
+> [!TIP]
+> **先选账号，再批量测试。** 未勾选账号时，工具栏显示「测试全部」，会遍历当前筛选范围内可测试的账号。勾选后按钮变为「测试所选」。每次实际调用都会消耗所选 Key 的用量。
 
-如需部署网关，须自行配置 systemd socket 激活和访问权限：
+## 自动巡检
 
-- 让 systemd 通过文件描述符 3 传入一个私有 Unix 流套接字，并用 `StateDirectory=` 提供状态目录。只允许授权的插件进程访问控制套接字。
-- 插件进程读取 `CPR_RELAY_SOCKET`，默认路径为 `/run/cpr-relay/control.sock`。若宿主在容器内，需让该路径在容器内可见。
-- 在网关服务的环境中分别设置 `CPR_LISTEN_PORT` 和 `CPR_UPSTREAM_PORT`，取值为两个不同的有效端口。网关仅监听并连接 `127.0.0.1`，不能代替认证和 TLS。
-- 仅将需要时段控制的流量转发给网关。启用前核对暂停窗口和每日浮动，暂停会影响正在进行的流式请求。
+全局巡检默认关闭。在 **设置** 中选择检测方式、分组、客户端 Key 和等待间隔，再开启并保存。账号行上的开关决定该账号是否参加巡检，不会改变宿主里的账号启用状态。
 
-## 许可与来源
+- **糖果**：每个账号本轮首次答对就停止；连续答错达到设定上限才标记降级。请求失败会结束本轮，不计为答错。
+- **鹈鹕**：每轮生成一次并归档，供人工对比。
+- **音频快检**：每轮只发一次，不重试；异常与明确拒收分开记录。
 
-本项目采用 [GPL-3.0-only](LICENSE)。糖果题、判定逻辑和部分界面样式参考 [Nanboom233/codex-candy-eval](https://github.com/Nanboom233/codex-candy-eval) 及 Sub2API 实现。保留原许可文本：[糖果测试](LICENSE.candy-upstream)、[上游](LICENSE.upstream)、[界面](LICENSE.ui)。[宿主 SDK](https://github.com/zyycn/codex-proxy-rs) 和 [UI 组件库](https://github.com/zyycn/codex-proxy-ui) 遵循各自的许可。
+## 可选网关
+
+不部署网关也能运行三种测试。[gateway.py](gateway.py) 是独立的本机服务，用于按北京时间控制 API 开放时段，并与巡检同步。网关不可达时，中转时段面板会提示错误，巡检改用插件的备用时段。
+
+<details>
+<summary><strong>展开查看接入条件、环境变量和本地测试</strong></summary>
+
+通过 systemd 套接字激活，把一个私有 Unix 流套接字作为文件描述符 3 传入网关，并用 `StateDirectory=` 提供状态目录。只允许授权进程访问控制套接字。
+
+| 变量 | 设置位置 | 说明 |
+| :--- | :--- | :--- |
+| `CPR_RELAY_SOCKET` | 插件进程 | 默认 `/run/cpr-relay/control.sock`。宿主在容器内时，确保容器能访问该路径。 |
+| `CPR_LISTEN_PORT` | 网关服务 | 网关监听的本机端口，必填。 |
+| `CPR_UPSTREAM_PORT` | 网关服务 | 上游服务的本机端口，必填，不能与监听端口相同。 |
+
+网关只监听和连接 `127.0.0.1`，不能代替认证或 TLS。接入前核对暂停时间与每日浮动范围，进入暂停时段会影响正在进行的流式请求。
+
+在带时区数据的 Linux 环境下，使用 Python 3.12 运行以下检查。测试只使用临时文件、Unix 套接字与本机回环连接。
+
+```sh
+python3 test_gateway.py
+```
+
+</details>
+
+## 隐私与许可
+
+账号、客户端 Key 和模型调用由宿主管理。管理页和历史记录可能包含账号名称、邮箱、回答及生成的页面。请限制访问权限；分享截图或提交问题前，先核对并遮盖敏感内容。
+
+本项目采用 [GPL-3.0-only](LICENSE)。糖果题、判定逻辑及部分界面样式参考 [Nanboom233/codex-candy-eval](https://github.com/Nanboom233/codex-candy-eval) 和 Sub2API 实现。保留原许可文本：[糖果测试](LICENSE.candy-upstream) · [上游](LICENSE.upstream) · [界面](LICENSE.ui)。[宿主 SDK](https://github.com/zyycn/codex-proxy-rs) 和 [UI 组件库](https://github.com/zyycn/codex-proxy-ui) 遵循各自许可。
