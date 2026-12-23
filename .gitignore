@@ -1,0 +1,45 @@
+# Build outputs
+node_modules/
+dist/
+target/
+.sdk/
+.vite/
+*.tsbuildinfo
+*.tar.gz
+*.tgz
+*.zip
+*.sha256
+__pycache__/
+*.py[cod]
+.venv/
+
+# Credentials and operator data
+.env
+.env.*
+.npmrc
+*.key
+*.pem
+*.p12
+*.pfx
+*.sock
+*.log
+*.dump
+*.sqlite*
+*.db
+*.bak
+backup/
+backups/
+data/
+.runtime/
+hours.json
+schedule.conf
+config.yaml
+*report*.json
+*result*.json
+*verification*.json
+*performance*.json
+
+# Editor files
+.DS_Store
+.vscode/
+.idea/

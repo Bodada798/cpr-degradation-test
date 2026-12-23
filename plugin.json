@@ -1,0 +1,44 @@
+{
+  "manifestVersion": 2,
+  "name": "degradation-test",
+  "displayName": "降智测试",
+  "publisher": "community",
+  "version": "1.1.4",
+  "description": "Sub2API 糖果/鹈鹕/音频快检测试、历史记录与自动巡检",
+  "license": "GPL-3.0-only",
+  "author": "Degradation Test contributors",
+  "engines": {
+    "codex-proxy-rs": ">=3.66.1-rc.2, <4.0.0"
+  },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "management": {
+      "version": 2
+    },
+    "maintenance": {}
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css"
+  },
+  "state": [
+    {
+      "namespace": "evaluation",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object"
+      },
+      "maximumRecords": 2000,
+      "maximumBytes": 16777216,
+      "maximumValueBytes": 262144,
+      "migratesFrom": []
+    }
+  ]
+}
