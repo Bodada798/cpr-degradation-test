@@ -145,7 +145,7 @@ onMounted(()=>{void refresh(true);timer=setInterval(()=>{if(!document.hidden)voi
 onUnmounted(()=>clearInterval(timer))
 
 // Account list and history display state.
-const enabledOnly = ref(false)
+const enabledOnly = ref(true)
 const masked = ref(false)
 const answerExpanded = ref<string[]>([])
 const visibleAccounts = computed(() => accounts.value.filter(a => (!enabledOnly.value || a.enabled)))

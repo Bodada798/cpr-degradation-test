@@ -39,7 +39,7 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.1.7**，不自动继承其他发布者的实例或历史 |
+| 插件 | `community.degradation-test` · **v1.1.8**，不自动继承其他发布者的实例或历史 |
 | 宿主 | Codex Proxy RS `>=3.66.1-rc.2, <4.0.0`，见 [plugin.json](plugin.json) |
 | 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.66.0/backend/apps/plugin-cli) |
 
@@ -78,6 +78,8 @@ cpr-plugin package \
 
 > [!TIP]
 > **先选账号，再批量测试。** 未勾选账号时，工具栏显示「测试全部」，会遍历当前筛选范围内可测试的账号。勾选后按钮变为「测试所选」。每次实际调用都会消耗所选 Key 的用量。
+
+糖果、绘图和音频快检共用「仅启用」筛选。打开插件时默认只显示已启用的账号，关闭开关可查看全部账号。重新加载页面后恢复默认筛选，不改变账号状态或巡检设置。
 
 ## 自动巡检
 

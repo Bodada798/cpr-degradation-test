@@ -3,7 +3,7 @@
   "name": "degradation-test",
   "displayName": "降智测试",
   "publisher": "community",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "description": "Sub2API 糖果/绘图（鹈鹕、小熊维尼）/音频快检测试、历史记录与自动巡检",
   "license": "GPL-3.0-only",
   "author": "Degradation Test contributors",
