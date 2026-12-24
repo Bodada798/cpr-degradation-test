@@ -63,6 +63,9 @@ function time(value?:string|number) {
   const ms = value == null ? NaN : new Date(value).getTime()
   return Number.isFinite(ms) ? beijingTime.format(ms) : '—'
 }
+function nextInspectionTime(value?: number) {
+  return value != null && value > 0 ? time(value) : '—'
+}
 const toggle = (ids:string[],id:string) => ids.includes(id)?ids.filter(v=>v!==id):[...ids,id]
 
 let pendingRefresh: Promise<Snapshot | undefined> | undefined
@@ -396,6 +399,9 @@ onUpdated(() => {
                 <span class="account-test-time"><UiIcon name="clock" />最近检测
                   <time v-if="last(a)?.time" :datetime="last(a)?.time">{{ time(last(a)?.time) }}</time><span v-else>尚无记录</span>
                 </span>
+                <span class="account-test-time"><UiIcon name="clock" />下次巡检
+                  <span>{{ nextInspectionTime(a.next_inspection_at_ms) }}</span>
+                </span>
               </div><div class="tags"><span class="tag">OpenAI</span><span v-if="a.plan_type" class="tag" :class="planClass(a.plan_type)">{{ a.plan_type }}</span><span v-if="!a.enabled" class="tag">已停用</span><span v-if="a.state.verdict==='degraded'" class="tag warn">巡检降级</span><span v-else-if="a.state.verdict==='normal'" class="tag inspection-normal">巡检正常</span></div></div>
               <div class="latest"><template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />测试中</span></template><template v-else-if="last(a)"><div class="latest-top"><span class="verdict" :class="resultKind(last(a))"><UiIcon :name="resultIcon(last(a))" />{{ resultLabel(last(a)) }}</span><span class="model-meta meta mono" :title="last(a)?.model+' / '+last(a)?.effort">{{ last(a)?.model }} / {{ last(a)?.effort }}</span></div><div class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((last(a)?.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric" title="输入 Token"><UiIcon name="arrow-down" />{{ last(a)?.input_tokens ?? '—' }}</span><span class="metric" title="输出 Token"><UiIcon name="arrow-up" />{{ last(a)?.output_tokens ?? '—' }}</span></div></template><span v-else class="none">尚未测试</span></div>
               <div class="row-meta" :class="{untested:!last(a)}"><div class="rate"><b class="mono">{{ rate(a) }}</b><small v-if="graded(a).length" class="mono">{{ graded(a).filter(r=>r.ok).length }}/{{ graded(a).length }}</small></div><div class="marks" aria-label="最近 20 次测试"><button v-for="r in a.state.results" :key="answerId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === answerId(a,r) ? 'active-result-details' : undefined"
@@ -444,6 +450,9 @@ onUpdated(() => {
                   <button class="toggle" type="button" :aria-expanded="plExpanded.includes(a.account_id)" :aria-controls="'pl-history-'+a.account_id" @click.stop="plExpanded=toggle(plExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="masked ? '账户已脱敏' : a.name">{{ a.name }}</span></button>
                   <span class="account-test-time"><UiIcon name="clock" />最近检测
                     <time v-if="lastPelican(a)?.time" :datetime="lastPelican(a)?.time">{{ time(lastPelican(a)?.time) }}</time><span v-else>尚无记录</span>
+                  </span>
+                  <span class="account-test-time"><UiIcon name="clock" />下次巡检
+                    <span>{{ nextInspectionTime(a.next_inspection_at_ms) }}</span>
                   </span>
                 </div>
                 <div class="tags"><span class="tag">OpenAI</span><span v-if="a.plan_type" class="tag" :class="planClass(a.plan_type)">{{ a.plan_type }}</span><span v-if="!a.enabled" class="tag">已停用</span></div>
@@ -535,6 +544,9 @@ onUpdated(() => {
                   <button class="toggle" type="button" :aria-expanded="auExpanded.includes(a.account_id)" :aria-controls="'audio-history-'+a.account_id" @click.stop="auExpanded=toggle(auExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="masked ? '账户已脱敏' : a.name">{{ a.name }}</span></button>
                   <span class="account-test-time"><UiIcon name="clock" />最近检测
                     <time v-if="lastAudio(a)?.time" :datetime="lastAudio(a)?.time">{{ time(lastAudio(a)?.time) }}</time><span v-else>尚无记录</span>
+                  </span>
+                  <span class="account-test-time"><UiIcon name="clock" />下次巡检
+                    <span>{{ nextInspectionTime(a.next_inspection_at_ms) }}</span>
                   </span>
                 </div>
                 <div class="tags"><span class="tag">OpenAI</span><span v-if="a.plan_type" class="tag" :class="planClass(a.plan_type)">{{ a.plan_type }}</span><span v-if="!a.enabled" class="tag">已停用</span><span v-if="a.state.verdict==='degraded'" class="tag warn">巡检降级</span><span v-else-if="a.state.verdict==='normal'" class="tag inspection-normal">巡检正常</span></div>

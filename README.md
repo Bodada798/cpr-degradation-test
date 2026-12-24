@@ -37,7 +37,7 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.1.4**，不自动继承其他发布者的实例或历史 |
+| 插件 | `community.degradation-test` · **v1.1.5**，不自动继承其他发布者的实例或历史 |
 | 宿主 | Codex Proxy RS `>=3.66.1-rc.2, <4.0.0`，见 [plugin.json](plugin.json) |
 | 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.66.0/backend/apps/plugin-cli) |
 
@@ -80,6 +80,8 @@ cpr-plugin package \
 ## 自动巡检
 
 全局巡检默认关闭。在 **设置** 中选择检测方式、分组、客户端 Key 和等待间隔，再开启并保存。账号行上的开关决定该账号是否参加巡检，不会改变宿主里的账号启用状态。
+
+在糖果、鹈鹕和音频快检的账号列表中，**最近检测** 下方会显示 **下次巡检** 的预计时间（北京时间）。没有排期时显示 `—`。
 
 - **糖果**：每个账号本轮首次答对就停止；连续答错达到设定上限才标记降级。请求失败会结束本轮，不计为答错。
 - **鹈鹕**：每轮生成一次并归档，供人工对比。
