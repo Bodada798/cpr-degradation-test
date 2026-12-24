@@ -41,7 +41,7 @@ const draft = reactive<Settings>({ enabled:false, inspection_mode:'candy', pelic
 const draftRevision = ref<number|null>(null)
 const inspectionModeOptions: { value: InspectionMode; label: string }[] = [
   { value: 'candy', label: '糖果题' },
-  { value: 'pelican', label: '鹈鹕' },
+  { value: 'pelican', label: '绘图' },
   { value: 'audio', label: '音频快检' },
 ]
 const inspectionModeLabel = (mode?: string) => inspectionModeOptions.find(o => o.value === mode)?.label || '糖果题'
@@ -306,7 +306,7 @@ async function runBatch(mode: InspectionMode) {
     candy: { active: batch, stop: stopBatch, targets: selectableAccounts.value.filter(a =>
       !selected.value.length || selected.value.includes(a.account_id)), label: '批量糖果测试' },
     audio: { active: auBatch, stop: auStop, targets: auTargets.value, label: '批量音频快检' },
-    pelican: { active: plBatch, stop: plStop, targets: plTargets.value, label: '批量鹈鹕测试' },
+    pelican: { active: plBatch, stop: plStop, targets: plTargets.value, label: '批量绘图测试' },
   }[mode]
   if (active.value) return
   active.value = true
@@ -335,7 +335,7 @@ async function clearPelicans() {
     await request('pelican-clear', {})
     pages.clear()
     await refresh()
-    notice.value = '鹈鹕历史已清空'
+    notice.value = '绘图历史已清空'
   } catch (e) { error.value = (e as Error).message }
   finally { clearing.value = false }
 }
@@ -351,7 +351,7 @@ onUpdated(() => {
       <div class="page-navigation card">
         <div class="tabs" role="tablist" aria-label="测试类型">
           <button id="tab-candy" class="tab" role="tab" :aria-selected="tab==='candy'" aria-controls="candy-panel" @click="selectTab('candy')">糖果</button>
-          <button id="tab-pelican" class="tab" role="tab" :aria-selected="tab==='pelican'" aria-controls="pelican-panel" @click="selectTab('pelican')">鹈鹕</button>
+          <button id="tab-pelican" class="tab" role="tab" :aria-selected="tab==='pelican'" aria-controls="pelican-panel" @click="selectTab('pelican')">绘图</button>
           <button id="tab-audio" class="tab" role="tab" :aria-selected="tab==='audio'" aria-controls="audio-panel" @click="selectTab('audio')">音频快检</button>
           <button id="tab-settings" class="tab" role="tab" :aria-selected="tab==='settings'" aria-controls="settings-panel" @click="selectTab('settings')">设置</button>
         </div>
@@ -415,28 +415,28 @@ onUpdated(() => {
       </section>
       <section v-if="snapshot && tab==='pelican'" id="pelican-panel" role="tabpanel" aria-labelledby="tab-pelican">
         <div class="panel-intro">
-          <p>让模型用 SVG / HTML 绘制鹈鹕骑自行车画面，直观对比不同账户的生成质量与细节表现。</p>
+          <p>{{ variant === 'winnie-the-pooh' ? '手写 HTML，10 笔内画出小熊维尼。每条连续的线算一笔，放大画面可查看并保存源码。' : '选择鹈鹕骑车或小熊维尼，对比各账号的绘图效果。' }}</p>
           <details class="problem"><summary><UiIcon name="chevron-right" class="chev" />查看题目</summary>
             <div class="problem-body"><pre class="mono"><code>{{ snapshot.pelican_variants.find(v => v.id === variant)?.prompt }}</code></pre></div>
           </details>
         </div>
         <form id="pl-toolbar" class="card toolbar" @submit.prevent="runBatch('pelican')">
           <label class="field"><span class="field-label">分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="账户分组" :disabled="plBatch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
-          <ModelPicker v-model="model" label="鹈鹕测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
+          <ModelPicker v-model="model" label="绘图测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
           <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" aria-label="推理强度" :disabled="plBatch"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
-          <label class="field"><span class="field-label">版本</span><span class="native-select"><select v-model="variant" aria-label="鹈鹕测试版本" :disabled="plBatch"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
+          <label class="field"><span class="field-label">题目</span><span class="native-select"><select v-model="variant" aria-label="绘图题目" :disabled="plBatch"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
           <button v-if="plBatch" class="btn ghost danger" type="button" @click="plStop=true"><UiIcon name="square" />停止后续测试</button>
           <button v-else class="btn" type="submit" :disabled="!key || !model.trim() || !plTargets.length || busy.length>0 || clearing"><UiIcon name="play" />{{ plSelected.length ? '测试所选' : '测试全部' }}<span v-if="plSelected.length" class="mono">{{ plSelected.length }}</span></button>
-          <div class="key-context"><label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" aria-label="客户端 Key" :disabled="plBatch || batch"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label><p>每个账号使用账号管理中绑定的代理，点击预览缩略图可放大观看动画。</p></div>
+          <div class="key-context"><label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" aria-label="客户端 Key" :disabled="plBatch || batch"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label><p>每个账号使用账号管理中绑定的代理，点击缩略图可放大查看作品。</p></div>
         </form>
-        <section class="card" aria-label="账户鹈鹕测试结果">
+        <section class="card" aria-label="账户绘图测试结果">
           <div class="section-head credential-head">
             <h2>账户 <span class="account-count">{{ visibleAccounts.length }}</span></h2>
             <label class="switch credential-enabled-filter"><input v-model="enabledOnly" type="checkbox" role="switch" aria-label="仅启用" /><span>仅启用</span></label>
             <span class="inspection-status"><span class="inspection-indicator" :class="{active:snapshot.settings.enabled}" />{{ snapshot.settings.enabled ? `自动巡检已开启 · ${inspectionModeLabel(snapshot.settings.inspection_mode)}` : '自动巡检已关闭' }}</span>
             <div class="credential-filters"><input v-model="search" class="account-search" placeholder="搜索账号" aria-label="搜索账号" /></div>
             <div class="list-actions">
-              <button class="btn ghost danger" type="button" :disabled="plBatch || clearing || !!busy.length || snapshot.accounts.some(a => a.pelican_running) || !snapshot.accounts.some(lastPelican)" @click="clearDialog?.showModal()"><UiIcon name="trash" />清空鹈鹕历史</button>
+              <button class="btn ghost danger" type="button" :disabled="plBatch || clearing || !!busy.length || snapshot.accounts.some(a => a.pelican_running) || !snapshot.accounts.some(lastPelican)" @click="clearDialog?.showModal()"><UiIcon name="trash" />清空绘图历史</button>
               <button class="btn ghost icon-button" type="button" :aria-label="masked ? '取消脱敏' : '脱敏'" :title="masked ? '取消脱敏' : '脱敏'" :aria-pressed="masked" @click="masked=!masked"><UiIcon :name="masked ? 'eye-off' : 'eye'" /></button>
             </div>
           </div>
@@ -475,14 +475,14 @@ onUpdated(() => {
                 <span v-else class="none">尚未测试</span>
               </div>
               <div class="row-meta" :class="{untested:!lastPelican(a)}">
-                <PelicanPreview v-if="lastPelican(a)?.status==='completed'" :key="lastPelican(a)!.id" :load="() => loadPage(a,lastPelican(a)!)" @open="openPelican($event,a,lastPelican(a)!)" />
+                <PelicanPreview v-if="lastPelican(a)?.status==='completed'" :key="lastPelican(a)!.id" :result="lastPelican(a)!" :load="() => loadPage(a,lastPelican(a)!)" @open="openPelican($event,a,lastPelican(a)!)" />
                 <span v-else class="none">—</span>
                 <label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label>
               </div>
               <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || plBatch || clearing" @click.stop="runSingle('pelican', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
             </div>
             <section v-if="plExpanded.includes(a.account_id)" :id="'pl-history-'+a.account_id" class="history-panel">
-              <div class="history-title">鹈鹕历史记录</div>
+              <div class="history-title">绘图历史记录</div>
               <div class="result-history">
                 <div v-if="!a.pelicans?.length" class="none">暂无测试记录</div>
                 <article v-for="r in pelicanHistory(a)" :key="r.id" class="history-card">
@@ -490,22 +490,22 @@ onUpdated(() => {
                     <div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="tag">{{ variantLabel(r.variant) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div>
                     <span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span v-if="r.input_tokens != null" class="metric">输入 {{ r.input_tokens }}</span><span v-if="r.output_tokens != null" class="metric">输出 {{ r.output_tokens }}</span><span v-if="r.reasoning_tokens != null" class="metric">推理 {{ r.reasoning_tokens }}</span></span>
                   </div>
-                  <div class="history-card-body"><PelicanPreview v-if="r.status==='completed'" :load="() => loadPage(a,r)" @open="openPelican($event,a,r)" /><span v-else class="detail-warning">{{ r.error || '未生成画面' }}</span></div>
+                  <div class="history-card-body"><PelicanPreview v-if="r.status==='completed'" :result="r" :load="() => loadPage(a,r)" @open="openPelican($event,a,r)" /><span v-else class="detail-warning">{{ r.error || '未生成画面' }}</span></div>
                 </article>
               </div>
             </section>
           </article>
         </section>
         <dialog ref="detail" class="result-dialog pelican-dialog" aria-labelledby="pelican-detail-title" @close="activePage=undefined" @click.self="detail?.close()">
-          <div class="section-head result-dialog-head"><h2 id="pelican-detail-title">鹈鹕画面</h2><button class="btn ghost icon-button" type="button" aria-label="关闭画面" @click="detail?.close()"><UiIcon name="x" /></button></div>
+          <div class="section-head result-dialog-head"><h2 id="pelican-detail-title">{{ activePage ? variantLabel(activePage.result.variant) : '绘图' }}</h2><button class="btn ghost icon-button" type="button" aria-label="关闭画面" @click="detail?.close()"><UiIcon name="x" /></button></div>
           <div v-if="activePage" class="result-dialog-body">
             <div class="result-dialog-meta">{{ variantLabel(activePage.result.variant) }} · {{ time(activePage.result.time) }} · {{ activePage.result.model }} / {{ activePage.result.effort }}<template v-if="activePage.result.duration_ms != null"> · {{ (activePage.result.duration_ms / 1000).toFixed(1) }}s</template></div>
-            <PelicanPreview :key="activePage.account.account_id + ':' + activePage.result.id" full :load="() => loadPage(activePage!.account,activePage!.result)" />
+            <PelicanPreview :key="activePage.account.account_id + ':' + activePage.result.id" full :result="activePage.result" :load="() => loadPage(activePage!.account,activePage!.result)" />
           </div>
         </dialog>
         <dialog ref="clearDialog" class="confirm" aria-labelledby="pelican-clear-title" @click.self="clearDialog?.close()">
-          <h2 id="pelican-clear-title">清空鹈鹕历史？</h2>
-          <p>所有账户的鹈鹕记录和画面将被删除。</p>
+          <h2 id="pelican-clear-title">清空绘图历史？</h2>
+          <p>将删除所有账户、所有绘图题目的记录和已保存的 HTML 文件。</p>
           <div class="dialog-actions"><button class="btn ghost" type="button" autofocus @click="clearDialog?.close()">取消</button><button class="btn danger" type="button" @click="clearPelicans">确认清空</button></div>
         </dialog>
       </section>
@@ -608,14 +608,14 @@ onUpdated(() => {
               </div>
               <p class="settings-note" aria-live="polite">
                 <template v-if="draft.inspection_mode === 'candy'">使用糖果题自动巡检：首次答对（输出 21）即结束本轮并标记正常，连续达到测试次数仍答错则标记降级，请求失败不判降级。</template>
-                <template v-else-if="draft.inspection_mode === 'pelican'">使用鹈鹕绘图自动巡检：每轮按所选版本和模型生成 1 次鹈鹕 SVG/HTML 画面并归档至「鹈鹕」页面，便于肉眼抽查画质。</template>
+                <template v-else-if="draft.inspection_mode === 'pelican'">每轮按所选题目和模型生成一幅画，保存在「绘图」历史中，供人工检查。</template>
                 <template v-else>使用音频快检自动巡检：固定向 <b class="mono">{{ audioModel }}</b> 发送单次 0.5 秒 A1 WAV 音频（low 推理，不重试）。上游明确返回 400 不支持音频即标记降级，完整完成标记正常，其余异常不判降级。</template>
               </p>
             </div>
             <p class="settings-note settings-span">自动巡检优先使用中转网关的开放时段。无法读取网关时，使用插件的备用巡检时段。</p>
             <label class="field"><span>最短等待（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required aria-label="最短等待分钟" /></label><label class="field"><span>最长等待（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required aria-label="最长等待分钟" /></label>
             <label v-if="draft.inspection_mode === 'candy'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
-            <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>鹈鹕测试版本</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检鹈鹕版本"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
+            <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>绘图题目</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检绘图题目"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
             <label v-else class="field"><span>每账户请求次数</span><input value="固定 1 次（不重试）" readonly aria-label="音频快检次数" /></label>
             <label class="field"><span>账户分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="巡检账户分组"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
           </div></section>

@@ -1,4 +1,4 @@
-//! 糖果、鹈鹕与音频快检降智测试、历史与自动巡检，复用宿主账号、执行租约、代理和用量链
+//! 糖果、绘图与音频快检降智测试、历史与自动巡检，复用宿主账号、执行租约、代理和用量链
 use crate::{RunKind, Running, audio, pelican, state::*, window::InspectionWindow};
 use chrono::Utc;
 use gateway_plugin_sdk::{
@@ -90,7 +90,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "degradation-test".into(),
             title: "降智测试".into(),
-            description: Some("糖果/鹈鹕/音频快检测试与自动巡检".into()),
+            description: Some("糖果/绘图/音频快检测试与自动巡检".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -242,7 +242,7 @@ fn validate_settings(v: &Value) -> Result<(), PluginFault> {
     }
     let variant = v["pelican_variant"].as_str().unwrap_or("original");
     if pelican::find_variant(variant).is_none() {
-        return Err(fault("鹈鹕测试版本无效"));
+        return Err(fault("绘图题目无效"));
     }
     let min = v["min_wait_minutes"].as_u64().unwrap_or(0);
     let max = v["max_wait_minutes"].as_u64().unwrap_or(0);
@@ -581,8 +581,7 @@ async fn route(
             validate_effort(&body)?;
             let effort = body["effort"].as_str().unwrap();
             let variant_id = body["variant"].as_str().unwrap_or("original");
-            let variant =
-                pelican::find_variant(variant_id).ok_or_else(|| fault("鹈鹕测试版本无效"))?;
+            let variant = pelican::find_variant(variant_id).ok_or_else(|| fault("绘图题目无效"))?;
             let id = text(&body, "account_id")?;
             let run_id = text(&body, "run_id")?;
             let a = accounts(host)
@@ -624,7 +623,7 @@ async fn route(
             let record_id = record_id_text(&body, "record_id")?;
             let (version, value) = get(host, &pelican_page_key(id, record_id)).await?;
             let Some(html) = version.and_then(|_| value["html"].as_str()) else {
-                return Err(fault("鹈鹕画面不存在或已被清理"));
+                return Err(fault("绘图结果不存在或已被清理"));
             };
             Ok(json!({"html": html}))
         }
@@ -728,7 +727,7 @@ fn acquire(running: Running, id: &str, kind: RunKind) -> Result<Guard, PluginFau
     if let Some(existing) = map.get(id) {
         let label = match existing {
             RunKind::Candy => "糖果测试",
-            RunKind::Pelican => "鹈鹕测试",
+            RunKind::Pelican => "绘图测试",
             RunKind::Audio => "音频快检",
         };
         return Err(PluginFault::new(
@@ -1713,6 +1712,13 @@ mod tests {
             "inspection_mode": "unknown"
         }));
         assert!(validate_settings(&invalid_mode).is_err());
+
+        let pooh = settings(json!({
+            "client_key_id": "key-1",
+            "inspection_mode": "pelican",
+            "pelican_variant": "winnie-the-pooh"
+        }));
+        assert!(validate_settings(&pooh).is_ok());
 
         let invalid_variant = settings(json!({
             "client_key_id": "key-1",

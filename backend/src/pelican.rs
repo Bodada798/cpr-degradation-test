@@ -1,4 +1,4 @@
-//! 鹈鹕 SVG/HTML 降智测试变体定义、代码块提取与页面包装，对齐 Sub2API 实现
+//! 绘图题目定义、代码块提取与页面包装。
 use serde_json::{Value, json};
 
 pub const PELICAN_MAX_CODE: usize = 256 << 10;
@@ -20,7 +20,7 @@ pub struct PelicanVariant {
 pub const PELICAN_VARIANTS: &[PelicanVariant] = &[
     PelicanVariant {
         id: "original",
-        label: "原版",
+        label: "鹈鹕·原版",
         language: "html",
         prompt: concat!(
             "不使用任何工具，也不要创建或修改文件，直接在回复中完成以下任务：\n\n",
@@ -30,7 +30,7 @@ pub const PELICAN_VARIANTS: &[PelicanVariant] = &[
     },
     PelicanVariant {
         id: "all-in-one",
-        label: "多合一版",
+        label: "鹈鹕·多合一",
         language: "svg",
         prompt: concat!(
             "不使用任何工具，也不要创建或修改文件，直接在回复中完成以下任务：\n\n",
@@ -42,6 +42,16 @@ pub const PELICAN_VARIANTS: &[PelicanVariant] = &[
             "五角星形 7 6 4”\n\n",
             "的结果数值\n\n",
             "在一个 ```svg 代码块中给出完整的 SVG 文件。"
+        ),
+    },
+    PelicanVariant {
+        id: "winnie-the-pooh",
+        label: "小熊维尼",
+        language: "html",
+        prompt: concat!(
+            "用HTML中的线条拼出小熊维尼，只允许手写HTML，10笔内完成，最后保存HTML文件。\n\n",
+            "一笔指一条连续的线，提笔再画另计一笔。不要使用工具、脚本、图片或外部资源。\n",
+            "只返回一个 ```html 代码块，包含从 <!doctype html> 到 </html> 的完整静态页面。插件会将代码保存为 HTML 文件。"
         ),
     },
 ];
@@ -78,6 +88,14 @@ impl PelicanVariant {
                 "{lang_upper} 超过 {} KB，未保存",
                 PELICAN_MAX_CODE >> 10
             ));
+        }
+        if self.id == "winnie-the-pooh" {
+            let lower = code.to_ascii_lowercase();
+            if !(lower.starts_with("<!doctype html") || lower.starts_with("<html"))
+                || !lower.contains("</html>")
+            {
+                return Err("未返回完整的 HTML 文件".into());
+            }
         }
         let html = if self.language == "svg" {
             let trimmed = code.trim_start();
@@ -222,6 +240,35 @@ mod tests {
             let empty_pref = format!("```{lang}\n\n```\n```xml\n<svg/>\n```");
             assert_eq!(extract_code(&empty_pref, lang), "");
         }
+    }
+
+    #[test]
+    fn pooh_is_a_separate_html_question_and_keeps_the_original_default() {
+        assert_eq!(PELICAN_VARIANTS[0].id, "original");
+        let v = find_variant("winnie-the-pooh").unwrap();
+        assert_eq!(v.language, "html");
+        let task = "用HTML中的线条拼出小熊维尼，只允许手写HTML，10笔内完成，最后保存HTML文件";
+        assert!(v.prompt.starts_with(task));
+        let variants = variants_json();
+        let entry = variants
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == v.id)
+            .unwrap();
+        assert_eq!(entry["label"], "小熊维尼");
+        assert_eq!(entry["prompt"], v.prompt);
+    }
+
+    #[test]
+    fn pooh_saves_the_document_not_the_fence_or_an_empty_claim() {
+        let v = find_variant("winnie-the-pooh").unwrap();
+        let doc = "<!doctype html><html lang='zh'><body>线条</body></html>";
+        assert_eq!(v.page(&format!("```html\n{doc}\n```")).unwrap(), doc);
+        assert_eq!(v.page(doc).unwrap(), doc);
+        assert!(v.page("文件已经保存").is_err());
+        assert!(v.page("```html\n已保存\n```").is_err());
+        assert!(v.page("<!doctype html><html><body>").is_err());
     }
 
     #[test]
