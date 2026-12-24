@@ -257,6 +257,164 @@ fn validate_settings(v: &Value) -> Result<(), PluginFault> {
     Ok(())
 }
 
+// Keep the anchor in the same versioned write as the new settings. A non-zero
+// anchor is pending until every eligible account has been updated. Retrying
+// after an interruption uses the same deadlines, not another wait from "now".
+const SCHEDULE: &str = "_schedule_v1";
+static PLAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn interval_changed(old: &Value, new: &Value) -> bool {
+    old["min_wait_minutes"] != new["min_wait_minutes"]
+        || old["max_wait_minutes"] != new["max_wait_minutes"]
+}
+
+fn in_scope(config: &Value, account: &Value) -> bool {
+    config["enabled"] == true
+        && account["enabled"] == true
+        && (config["group_id"].as_str().unwrap_or("").is_empty()
+            || account["group_ids"]
+                .as_array()
+                .is_some_and(|g| g.contains(&config["group_id"])))
+}
+
+fn scheduled_at(config: &Value, id: &str, anchor: i64) -> i64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // Settings have already been validated. Spread accounts even when the
+    // whole batch is saved in one millisecond. Keep the raw deadline in state;
+    // snapshot and execution both apply the current relay window dynamically.
+    let min = config["min_wait_minutes"].as_i64().unwrap() * 60;
+    let max = config["max_wait_minutes"].as_i64().unwrap() * 60;
+    let mut h = DefaultHasher::new();
+    (id, anchor).hash(&mut h);
+    anchor + (min + (h.finish() % (max - min + 1) as u64) as i64) * 1000
+}
+
+fn plan_anchor(current: &Value, value: &Value, now: i64) -> i64 {
+    if value["enabled"] != true {
+        0
+    } else if interval_changed(current, value) {
+        now
+    } else {
+        current[SCHEDULE].as_i64().unwrap_or(0)
+    }
+}
+
+fn set_deadline(state: &mut Value, due: i64) -> bool {
+    if state["inspection_enabled"] == false || state["next_at_ms"] == due {
+        return false;
+    }
+    state["next_at_ms"] = json!(due);
+    true
+}
+
+fn needs_repair(state: &Value, latest: i64) -> bool {
+    state["inspection_enabled"] != false && state["next_at_ms"].as_i64().is_some_and(|t| t > latest)
+}
+
+fn can_finish(config: &Value, current: &Value, account: &Value, unchanged: bool) -> bool {
+    unchanged
+        && current[SCHEDULE].as_i64() == Some(0)
+        && !interval_changed(config, current)
+        && in_scope(current, account)
+}
+
+enum ScheduleWrite {
+    Replan(u64),
+    Completed(Option<i64>),
+}
+
+async fn write_deadline(
+    host: &HostClient,
+    config: &Value,
+    account: &Value,
+    anchor: i64,
+    cause: ScheduleWrite,
+) -> Result<(), PluginFault> {
+    let id = text(account, "account_id")?;
+    let key = account_key(id);
+    let due = scheduled_at(config, id, anchor);
+    for _ in 0..5 {
+        let (v, mut saved) = get(host, &key).await?;
+        let previous_due = saved["next_at_ms"].as_i64();
+        if !set_deadline(&mut saved, due) {
+            return Ok(());
+        }
+        // Read settings AFTER the account. A newer plan is either visible
+        // here, or will win through the account version check and retry.
+        let (version, current) = get(host, "settings").await?;
+        match cause {
+            ScheduleWrite::Replan(expected) if version != Some(expected) => {
+                return Err(PluginFault::new(ErrorCode::Conflict, "巡检设置已更新"));
+            }
+            ScheduleWrite::Completed(previous) => {
+                let current = settings(current);
+                if !can_finish(config, &current, account, previous_due == previous) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        match put(host, &key, v, saved).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.code == ErrorCode::Conflict => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(PluginFault::new(ErrorCode::Conflict, "账号排期写入冲突"))
+}
+
+async fn apply_plan(
+    host: &HostClient,
+    version: u64,
+    mut config: Value,
+) -> Result<u64, PluginFault> {
+    let anchor = config[SCHEDULE].as_i64().unwrap_or(0);
+    if anchor == 0 {
+        return Ok(version);
+    }
+    let mut result = Ok(());
+    for a in accounts(host)
+        .await?
+        .iter()
+        .filter(|a| in_scope(&config, a))
+    {
+        if let Err(error) =
+            write_deadline(host, &config, a, anchor, ScheduleWrite::Replan(version)).await
+        {
+            result = Err(error);
+        }
+    }
+    result?;
+    config[SCHEDULE] = json!(0);
+    put(host, "settings", Some(version), config).await
+}
+
+// Upgrade once: only rebuild a legacy batch if an eligible raw deadline
+// exceeds the configured upper bound. Never postpone valid batches on restart.
+async fn repair_legacy(
+    host: &HostClient,
+    version: u64,
+    mut config: Value,
+) -> Result<(), PluginFault> {
+    let now = Utc::now().timestamp_millis();
+    let latest = now + config["max_wait_minutes"].as_i64().unwrap() * 60_000;
+    config[SCHEDULE] = json!(0);
+    for a in accounts(host)
+        .await?
+        .iter()
+        .filter(|a| in_scope(&config, a))
+    {
+        let (_, state) = get(host, &account_key(text(a, "account_id")?)).await?;
+        if needs_repair(&state, latest) {
+            config[SCHEDULE] = json!(now);
+            break;
+        }
+    }
+    let v = put(host, "settings", Some(version), config.clone()).await?;
+    apply_plan(host, v, config).await?;
+    Ok(())
+}
+
 async fn route(
     call: &TypedCall<ManagementRequest>,
     running: Running,
@@ -274,7 +432,8 @@ async fn route(
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "snapshot") => {
             let (version, s) = get(host, "settings").await?;
-            let settings = settings(s);
+            let mut settings = settings(s);
+            settings.as_object_mut().unwrap().remove(SCHEDULE);
             let window = effective_inspection_window(&settings).await;
             let now = Utc::now().timestamp_millis();
             let mut list = vec![];
@@ -328,28 +487,24 @@ async fn route(
             Ok(json!(p))
         }
         ("POST", "settings") => {
+            let _plan = PLAN_LOCK.lock().await;
+            let (expected, saved) = get(host, "settings").await?;
+            if expected != body["expected_version"].as_u64() {
+                return Err(PluginFault::new(ErrorCode::Conflict, "设置已更新，请刷新"));
+            }
+            let current = settings(saved);
             let mut value = settings(body["value"].clone());
-            // Older management clients may submit settings without newer optional fields.
-            if [
+            // Older management clients may omit newer optional fields.
+            for field in [
                 "inspection_start",
                 "inspection_end",
                 "inspection_mode",
                 "pelican_variant",
-            ]
-            .iter()
-            .any(|field| body["value"].get(field).is_none())
-            {
-                let (_, saved) = get(host, "settings").await?;
-                let current = settings(saved);
-                for field in [
-                    "inspection_start",
-                    "inspection_end",
-                    "inspection_mode",
-                    "pelican_variant",
-                ] {
-                    if body["value"].get(field).is_none() {
-                        value[field] = current[field].clone();
-                    }
+                "min_wait_minutes",
+                "max_wait_minutes",
+            ] {
+                if body["value"].get(field).is_none() {
+                    value[field] = current[field].clone();
                 }
             }
             validate_settings(&value)?;
@@ -360,7 +515,11 @@ async fn route(
             {
                 return Err(fault("请选择可用 Key"));
             }
-            let version = put(host, "settings", body["expected_version"].as_u64(), value).await?;
+            value[SCHEDULE] = json!(plan_anchor(&current, &value, Utc::now().timestamp_millis()));
+            let version = put(host, "settings", expected, value.clone()).await?;
+            let version = apply_plan(host, version, value)
+                .await
+                .map_err(|_| fault("设置已保存，排期未全部写入，后台将自动重试，请刷新"))?;
             Ok(json!({"version":version}))
         }
         ("POST", "account") => {
@@ -1271,12 +1430,25 @@ pub async fn reconcile(
 }
 
 async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Result<(), PluginFault> {
-    let (_, s) = get(host, "settings").await?;
+    let Ok(plan) = PLAN_LOCK.try_lock() else {
+        return Ok(());
+    };
+    let (version, s) = get(host, "settings").await?;
     let config = settings(s);
     if config["enabled"] != true {
         return Ok(());
     }
     validate_settings(&config)?;
+    // Recover interrupted writes even during quiet hours. No tests are
+    // launched until the entire plan is committed.
+    if let Some(v) = version {
+        match config[SCHEDULE].as_i64() {
+            None => return repair_legacy(host, v, config).await,
+            Some(0) => {}
+            Some(_) => return apply_plan(host, v, config).await.map(|_| ()),
+        }
+    }
+    drop(plan);
     if !effective_inspection_window(&config)
         .await
         .is_open(Utc::now().timestamp_millis())
@@ -1285,12 +1457,7 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
     }
     let mode = config["inspection_mode"].as_str().unwrap_or("candy");
     for a in accounts(host).await? {
-        if a["enabled"] != true
-            || (!config["group_id"].as_str().unwrap_or("").is_empty()
-                && !a["group_ids"]
-                    .as_array()
-                    .is_some_and(|g| g.contains(&config["group_id"])))
-        {
+        if !in_scope(&config, &a) {
             continue;
         }
         let id = a["account_id"].as_str().unwrap();
@@ -1299,6 +1466,9 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
             || saved["next_at_ms"].as_i64().unwrap_or(0) > Utc::now().timestamp_millis()
         {
             continue;
+        }
+        if get(host, "settings").await?.0 != version {
+            return Ok(());
         }
         let kind = match mode {
             "pelican" => RunKind::Pelican,
@@ -1346,6 +1516,8 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
                     let (_, current) = get(host, "settings").await?;
                     let current = settings(current);
                     if current["enabled"] != true
+                        || current[SCHEDULE].as_i64() != Some(0)
+                        || interval_changed(&config, &current)
                         || !effective_inspection_window(&current)
                             .await
                             .is_open(Utc::now().timestamp_millis())
@@ -1374,18 +1546,14 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
                 }
             }
         }
-        let min = config["min_wait_minutes"].as_i64().unwrap_or(30);
-        let max = config["max_wait_minutes"].as_i64().unwrap_or(min);
-        let delay = min + (Utc::now().timestamp_millis().rem_euclid(max - min + 1));
-        for _ in 0..5 {
-            let (v, mut saved) = get(host, &account_key(id)).await?;
-            saved["next_at_ms"] = json!(Utc::now().timestamp_millis() + delay * 60000);
-            match put(host, &account_key(id), v, saved).await {
-                Ok(_) => break,
-                Err(e) if e.code == ErrorCode::Conflict => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        write_deadline(
+            host,
+            &config,
+            &a,
+            Utc::now().timestamp_millis(),
+            ScheduleWrite::Completed(saved["next_at_ms"].as_i64()),
+        )
+        .await?;
         break;
     }
     Ok(())
@@ -1394,6 +1562,105 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn auto_config() -> Value {
+        settings(json!({"enabled":true,"min_wait_minutes":25,"max_wait_minutes":35}))
+    }
+
+    #[test]
+    fn only_interval_changes_start_a_plan() {
+        let old = auto_config();
+        for (key, n) in [("min_wait_minutes", 26), ("max_wait_minutes", 40)] {
+            let mut new = old.clone();
+            new[key] = json!(n);
+            assert_eq!(plan_anchor(&old, &new, 123), 123);
+            new["enabled"] = json!(false);
+            assert_eq!(plan_anchor(&old, &new, 123), 0);
+        }
+        let mut new = old.clone();
+        new["inspection_mode"] = json!("audio");
+        new["group_id"] = json!("group-b");
+        new[SCHEDULE] = json!(999);
+        assert_eq!(plan_anchor(&old, &new, 123), 0);
+        let mut pending = old.clone();
+        pending[SCHEDULE] = json!(111);
+        assert_eq!(plan_anchor(&pending, &old, 123), 111);
+    }
+
+    #[test]
+    fn spread_is_bounded_repeatable_and_supports_fixed_wait() {
+        let mut config = auto_config();
+        let now = 1_800_000_000_000;
+        let mut times = std::collections::HashSet::new();
+        for n in 0..40 {
+            let id = n.to_string();
+            let due = scheduled_at(&config, &id, now);
+            assert!((25 * 60_000..=35 * 60_000).contains(&(due - now)));
+            assert_eq!(scheduled_at(&config, &id, now), due);
+            times.insert(due);
+        }
+        assert!(times.len() > 1);
+        config["max_wait_minutes"] = json!(25);
+        assert_eq!(scheduled_at(&config, "a", now), now + 25 * 60_000);
+    }
+
+    #[test]
+    fn only_participating_accounts_change_and_history_survives_retries() {
+        let mut config = auto_config();
+        let account = json!({"enabled":true, "group_ids":["g"]});
+        assert!(in_scope(&config, &account));
+        config["group_id"] = json!("g");
+        assert!(in_scope(&config, &account));
+        assert!(!in_scope(
+            &config,
+            &json!({"enabled":false,"group_ids":["g"]})
+        ));
+        assert!(!in_scope(
+            &config,
+            &json!({"enabled":true,"group_ids":["other"]})
+        ));
+        let mut state = json!({"verdict":"normal","results":[{"run_id":"first"}],"next_at_ms":500});
+        let mut expected = state.clone();
+        expected["next_at_ms"] = json!(300);
+        assert!(needs_repair(&state, 450));
+        assert!(set_deadline(&mut state, 300));
+        assert!(!set_deadline(&mut state, 300));
+        assert!(!needs_repair(&state, 300));
+        assert_eq!(state, expected);
+        state["inspection_enabled"] = json!(false);
+        assert!(!set_deadline(&mut state, 200));
+        assert!(!needs_repair(&state, 100));
+        assert_eq!(state["next_at_ms"], 300);
+    }
+
+    #[test]
+    fn stale_inspection_cannot_overwrite_new_deadline() {
+        let mut config = auto_config();
+        config[SCHEDULE] = json!(0);
+        let account = json!({"enabled":true});
+        assert!(can_finish(&config, &config, &account, true));
+        assert!(!can_finish(&config, &config, &account, false));
+        let mut current = config.clone();
+        current[SCHEDULE] = json!(123);
+        assert!(!can_finish(&config, &current, &account, true));
+        current[SCHEDULE] = json!(0);
+        current["min_wait_minutes"] = json!(20);
+        assert!(!can_finish(&config, &current, &account, true));
+    }
+
+    #[test]
+    fn replanned_deadlines_obey_live_relay_hours() {
+        let window = InspectionWindow::from_relay_hours(&json!({
+            "enabled":true,"start":"01:00","end":"07:00","jitter_minutes":0
+        }))
+        .unwrap();
+        // 16:50 UTC = 00:50 Beijing the next day.
+        let now = (16 * 60 + 50) * 60_000;
+        let due = scheduled_at(&auto_config(), "test", now);
+        assert!(!window.is_open(due));
+        assert_eq!(window.next_allowed(due), 23 * 60 * 60_000);
+        assert_eq!(InspectionWindow::always_open().next_allowed(due), due);
+    }
+
     #[test]
     fn keeps_original_grading_boundaries() {
         for s in ["21", "答案 **21** 个", "\\boxed{21}", "21个"] {
