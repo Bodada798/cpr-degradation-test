@@ -1,8 +1,10 @@
 //! 糖果/鹈鹕/音频快检降智测试管理、历史与自动巡检，模型执行和状态归宿主所有
+mod alerts;
 mod audio;
 mod evaluation;
 mod pelican;
 mod relay;
+mod results;
 mod state;
 mod window;
 
@@ -38,19 +40,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let running: Running = Arc::default();
     let pelican_queue: Arc<evaluation::PelicanQueue> = Arc::default();
+    let alerts = alerts::Alerts::from_config(&session.handshake().configuration);
+    let manual_alerts = alerts.clone();
     let management = running.clone();
     let management_queue = pelican_queue.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .management(evaluation::registration(), move |call| {
             let running = management.clone();
             let queue = management_queue.clone();
-            async move { evaluation::handle(call, running, queue).await }
+            let alerts = manual_alerts.clone();
+            async move { evaluation::handle(call, running, queue, alerts).await }
         })?
         .on(methods::RECONCILE, move |call| {
             let running = running.clone();
             let queue = pelican_queue.clone();
+            let alerts = alerts.clone();
             async move {
-                evaluation::reconcile(call.host, call.cancellation, running, queue).await?;
+                evaluation::reconcile(call.host, call.cancellation, running, queue, alerts).await?;
                 Ok(TypedReply::new(Empty {}))
             }
         })?

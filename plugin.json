@@ -3,7 +3,7 @@
   "name": "degradation-test",
   "displayName": "降智测试",
   "publisher": "community",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "description": "Sub2API 糖果/绘图（鹈鹕、小熊维尼）/音频快检测试、历史记录与自动巡检",
   "license": "GPL-3.0-only",
   "author": "Degradation Test contributors",
@@ -20,9 +20,14 @@
   },
   "configurationSchema": {
     "type": "object",
-    "properties": {},
+    "properties": {
+      "feishu_app_id": { "type": "string", "maxLength": 64 },
+      "feishu_app_secret": { "type": "string", "maxLength": 256 },
+      "feishu_user_open_id": { "type": "string", "maxLength": 128 }
+    },
     "additionalProperties": false
   },
+  "secretFields": ["feishu_app_id", "feishu_app_secret", "feishu_user_open_id"],
   "resources": {
     "web/index.html": "text/html",
     "web/app.js": "text/javascript",

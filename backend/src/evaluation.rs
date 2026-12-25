@@ -1,5 +1,12 @@
 //! 糖果、绘图与音频快检降智测试、历史与自动巡检，复用宿主账号、执行租约、代理和用量链
-use crate::{RunKind, Running, audio, pelican, state::*, window::InspectionWindow};
+use crate::{
+    RunKind, Running,
+    alerts::Alerts,
+    audio, pelican,
+    results::{Check, import_history, is_wrong, public_state, save_live},
+    state::*,
+    window::InspectionWindow,
+};
 use chrono::Utc;
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -111,8 +118,9 @@ pub async fn handle(
     call: TypedCall<ManagementRequest>,
     running: Running,
     queue: Arc<PelicanQueue>,
+    alerts: Alerts,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    match route(&call, running, queue).await {
+    match route(&call, running, queue, &alerts).await {
         Ok(v) => reply(200, v),
         Err(e) => reply(
             if e.code == ErrorCode::Conflict {
@@ -419,6 +427,7 @@ async fn route(
     call: &TypedCall<ManagementRequest>,
     running: Running,
     queue: Arc<PelicanQueue>,
+    alerts: &Alerts,
 ) -> Result<Value, PluginFault> {
     if !call.request.query.is_empty() {
         return Err(fault("此接口不支持查询参数"));
@@ -445,7 +454,7 @@ async fn route(
                 if let Some(due) = state["next_at_ms"].as_i64() {
                     a["next_inspection_at_ms"] = json!(window.next_allowed(due.max(now)));
                 }
-                a["state"] = state;
+                a["state"] = public_state(state);
                 a["version"] = json!(v);
                 a["pelicans"] = json!(pl_state["results"].as_array().cloned().unwrap_or_default());
                 a["audios"] = json!(
@@ -467,6 +476,7 @@ async fn route(
                 "settings_version": version,
                 "prompt": PROMPT,
                 "pelican_variants": pelican::variants_json(),
+                "feishu_alerts": alerts.status(),
                 "audio_model": audio::MODEL,
                 "audio_sample_id": audio::SAMPLE_ID,
             }))
@@ -571,7 +581,18 @@ async fn route(
                     continue;
                 }
                 let r = execute(host, id, &config, &rid, false).await;
-                save_result(host, id, r, None).await?;
+                save_live(
+                    host,
+                    alerts,
+                    id,
+                    &r,
+                    None,
+                    Check::Manual {
+                        round: run_id,
+                        runs,
+                    },
+                )
+                .await?;
             }
             Ok(json!({"completed":true}))
         }
@@ -678,7 +699,7 @@ async fn route(
                 return Ok(json!({"completed": true, "record": existing}));
             }
             let (summary, verdict) = execute_audio(host, id, client_key_id, run_id, false).await;
-            save_audio_result(host, id, summary.clone(), verdict).await?;
+            save_live(host, alerts, id, &summary, verdict, Check::Audio).await?;
             Ok(json!({"completed": true, "record": summary}))
         }
         ("POST", "import") => {
@@ -697,7 +718,7 @@ async fn route(
                 let records = e["results"]
                     .as_array()
                     .ok_or_else(|| fault("历史结果格式无效"))?;
-                merge_history(&mut saved, records);
+                import_history(&mut saved, records);
                 if version.is_none() {
                     saved["inspection_enabled"] =
                         json!(e["inspection_enabled"].as_bool().unwrap_or(true));
@@ -1201,49 +1222,6 @@ async fn execute_audio(
     (result, verdict)
 }
 
-async fn save_audio_result(
-    host: &HostClient,
-    id: &str,
-    summary: Value,
-    verdict: Option<&str>,
-) -> Result<(), PluginFault> {
-    let mut saved_audio = false;
-    for _ in 0..5 {
-        let (v, mut saved) = get(host, &audio_key(id)).await?;
-        merge_history(&mut saved, std::slice::from_ref(&summary));
-        match put(host, &audio_key(id), v, saved).await {
-            Ok(_) => {
-                saved_audio = true;
-                break;
-            }
-            Err(e) if e.code == ErrorCode::Conflict => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    if !saved_audio {
-        return Err(PluginFault::new(
-            ErrorCode::Conflict,
-            "音频快检结果保存冲突，请刷新查看记录",
-        ));
-    }
-    if let Some(verdict) = verdict {
-        for _ in 0..5 {
-            let (v, mut saved) = get(host, &account_key(id)).await?;
-            saved["verdict"] = json!(verdict);
-            match put(host, &account_key(id), v, saved).await {
-                Ok(_) => return Ok(()),
-                Err(e) if e.code == ErrorCode::Conflict => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        return Err(PluginFault::new(
-            ErrorCode::Conflict,
-            "账号状态保存冲突，请刷新查看记录",
-        ));
-    }
-    Ok(())
-}
-
 fn is_session_restriction_fault(fault: &PluginFault) -> bool {
     let msg = fault.message.to_ascii_lowercase();
     if msg.contains("session restrictions") || msg.contains("migration is disabled") {
@@ -1274,31 +1252,6 @@ fn safe_error(code: ErrorCode) -> &'static str {
         ErrorCode::Timeout => "模型响应超时",
         _ => "模型请求未完成，可在请求记录中查看原因",
     }
-}
-
-async fn save_result(
-    host: &HostClient,
-    id: &str,
-    result: Value,
-    verdict: Option<&str>,
-) -> Result<(), PluginFault> {
-    // CAS 冲突只重试状态合并，绝不重复模型请求
-    for _ in 0..5 {
-        let (v, mut saved) = get(host, &account_key(id)).await?;
-        merge_history(&mut saved, std::slice::from_ref(&result));
-        if let Some(v) = verdict {
-            saved["verdict"] = json!(v);
-        }
-        match put(host, &account_key(id), v, saved).await {
-            Ok(_) => return Ok(()),
-            Err(e) if e.code == ErrorCode::Conflict => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(PluginFault::new(
-        ErrorCode::Conflict,
-        "结果保存冲突，请刷新查看记录",
-    ))
 }
 
 async fn save_pelican_result(
@@ -1337,6 +1290,7 @@ pub async fn reconcile(
     cancellation: CallCancellation,
     running: Running,
     queue: Arc<PelicanQueue>,
+    alerts: Alerts,
 ) -> Result<(), PluginFault> {
     let started = tokio::time::Instant::now();
     let mut pelican_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
@@ -1390,8 +1344,9 @@ pub async fn reconcile(
         if accepting && candy_task.is_none() && tokio::time::Instant::now() >= next_candy {
             let task_host = host.clone();
             let task_running = running.clone();
+            let task_alerts = alerts.clone();
             candy_task = Some(tokio::spawn(async move {
-                reconcile_inspection_once(&task_host, task_running).await
+                reconcile_inspection_once(&task_host, task_running, &task_alerts).await
             }));
         }
 
@@ -1428,7 +1383,11 @@ pub async fn reconcile(
     }
 }
 
-async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Result<(), PluginFault> {
+async fn reconcile_inspection_once(
+    host: &HostClient,
+    running: Running,
+    alerts: &Alerts,
+) -> Result<(), PluginFault> {
     let Ok(plan) = PLAN_LOCK.try_lock() else {
         return Ok(());
     };
@@ -1488,7 +1447,7 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
                     true,
                 )
                 .await;
-                save_audio_result(host, id, summary, verdict).await?;
+                save_live(host, alerts, id, &summary, verdict, Check::Audio).await?;
             }
             "pelican" => {
                 let variant_id = config["pelican_variant"].as_str().unwrap_or("original");
@@ -1511,6 +1470,7 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
             _ => {
                 let max = config["max_tests_per_account"].as_u64().unwrap_or(3);
                 let mut verdict = None;
+                let mut all_wrong = true;
                 for n in 0..max {
                     let (_, current) = get(host, "settings").await?;
                     let current = settings(current);
@@ -1538,7 +1498,19 @@ async fn reconcile_inspection_once(host: &HostClient, running: Running) -> Resul
                     } else if graded && n + 1 == max {
                         verdict = Some("degraded");
                     }
-                    save_result(host, id, r, verdict).await?;
+                    all_wrong &= is_wrong(&r);
+                    save_live(
+                        host,
+                        alerts,
+                        id,
+                        &r,
+                        verdict,
+                        Check::Inspection {
+                            runs: max,
+                            all_wrong,
+                        },
+                    )
+                    .await?;
                     if pass || !graded {
                         break;
                     }
