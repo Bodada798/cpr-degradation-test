@@ -8,6 +8,10 @@ struct Fake {
     rows: Mutex<HashMap<String, (u64, Value)>>,
     conflicts: Mutex<HashMap<String, usize>>,
     racing_winner: Mutex<bool>,
+    // Bytes left in the namespace after unrelated keys, as well as a row cap.
+    available: Mutex<Option<usize>>,
+    rejected: Mutex<usize>,
+    conflict_after_capacity: Mutex<bool>,
 }
 
 impl Fake {
@@ -35,6 +39,30 @@ impl Store for Fake {
     async fn write(&self, key: &str, version: Option<u64>, row: Value) -> Result<(), PluginFault> {
         let mut rows = self.rows.lock().unwrap();
         assert_eq!(rows.get(key).map(|(v, _)| *v), version);
+        let bytes = row.to_string().len();
+        let other = rows
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, (_, v))| v.to_string().len())
+            .sum::<usize>();
+        if bytes > 262144
+            || self
+                .available
+                .lock()
+                .unwrap()
+                .is_some_and(|n| bytes + other > n)
+        {
+            *self.rejected.lock().unwrap() += 1;
+            return Err(PluginFault::new(ErrorCode::Capacity, "quota"));
+        }
+        if *self.rejected.lock().unwrap() > 0
+            && std::mem::take(&mut *self.conflict_after_capacity.lock().unwrap())
+        {
+            let (_, current) = rows.get_mut(key).unwrap();
+            current["next_at_ms"] = json!(77);
+            rows.get_mut(key).unwrap().0 += 1;
+            return Err(PluginFault::new(ErrorCode::Conflict, "changed"));
+        }
         let conflicts = &mut *self.conflicts.lock().unwrap();
         let remaining = conflicts.entry(key.to_string()).or_default();
         if *remaining > 0 {
@@ -411,4 +439,270 @@ async fn disabled_alerts_and_queue_overflow_do_not_block_saves() {
         store.row("account.a")["results"].as_array().unwrap().len(),
         2
     );
+}
+
+fn large_history(target: usize) -> Value {
+    let mut row = json!({"results":[],"inspection_enabled":true});
+    for i in 0..18 {
+        let mut old = candy(&format!("old-{i}"));
+        old["time"] = json!("2026-12-19T18:12:01Z");
+        old["answer"] = json!("");
+        row["results"].as_array_mut().unwrap().push(old);
+    }
+    let mut left = target - row.to_string().len();
+    for old in row["results"].as_array_mut().unwrap() {
+        let bytes = left.min(15000);
+        old["answer"] = json!("🍬".repeat(bytes / 4) + &"x".repeat(bytes % 4));
+        assert!(old["answer"].as_str().unwrap().chars().count() <= 4000);
+        left -= bytes;
+    }
+    assert_eq!(row.to_string().len(), target);
+    row
+}
+
+#[tokio::test]
+async fn near_limit_keeps_native_round_evidence_and_latest_claim() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    let old = large_history(261540);
+    store.write("account.a", None, old.clone()).await.unwrap();
+    save_live(&store, &alerts, "a", &candy("r.0"), None, manual("r", 2))
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    let row = store.row("account.a");
+    assert_eq!(row["results"][18][SIZE], 2);
+    save_live(&store, &alerts, "a", &candy("r.1"), None, manual("r", 2))
+        .await
+        .unwrap();
+    let card = rx.try_recv().unwrap();
+    let row = store.row("account.a");
+    assert_eq!(row[CLAIMS], json!([card.uuid]));
+    assert_eq!(row["results"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        &row["results"].as_array().unwrap()[..18],
+        old["results"].as_array().unwrap()
+    );
+    assert_eq!(*store.rejected.lock().unwrap(), 0);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn near_limit_replay_after_twenty_successes_cannot_repeat_an_alert() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    store
+        .write("account.a", None, large_history(261540))
+        .await
+        .unwrap();
+    save_live(&store, &alerts, "a", &candy("r.0"), None, manual("r", 1))
+        .await
+        .unwrap();
+    let card = rx.try_recv().unwrap();
+    let claimed = store.row("account.a")[CLAIMS].clone();
+    for i in 0..20 {
+        let round = format!("ok-{i}");
+        let mut r = candy(&format!("{round}.0"));
+        r["ok"] = json!(true);
+        save_live(&store, &alerts, "a", &r, None, manual(&round, 1))
+            .await
+            .unwrap();
+    }
+    save_live(&store, &alerts, "a", &candy("r.0"), None, manual("r", 1))
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(claimed, json!([card.uuid]));
+}
+
+#[test]
+fn snapshot_does_not_materialize_absent_results() {
+    for original in [
+        json!({}),
+        json!({"inspection_enabled":false,"next_at_ms":9}),
+        json!({"results":null}),
+        json!({"results":[]}),
+    ] {
+        let mut stored = original.clone();
+        stored[CLAIMS] = json!(["id"]);
+        assert_eq!(public_state(stored), original);
+        assert_eq!(public_state(original.clone()), original);
+    }
+}
+
+fn auto() -> Check<'static> {
+    Check::Inspection {
+        runs: 1,
+        all_wrong: true,
+    }
+}
+
+#[tokio::test]
+async fn namespace_capacity_does_not_lose_inspection_or_overwrite_racing_schedule() {
+    let mut r = candy("inspection.101.0");
+    r["inspection"] = json!(true);
+    let initial = json!({"next_at_ms":42,"inspection_enabled":true,"verdict":"normal"});
+    let mut expected = initial.clone();
+    expected["verdict"] = json!("degraded");
+    expected["results"] = json!([r.clone()]);
+    for race in [false, true] {
+        let store = Fake::default();
+        let (alerts, rx) = channel();
+        store
+            .write("account.a", None, initial.clone())
+            .await
+            .unwrap();
+        *store.available.lock().unwrap() = Some(expected.to_string().len() + 10);
+        *store.conflict_after_capacity.lock().unwrap() = race;
+        save_live(&store, &alerts, "a", &r, Some("degraded"), auto())
+            .await
+            .unwrap();
+        let mut wanted = expected.clone();
+        if race {
+            wanted["next_at_ms"] = json!(77)
+        }
+        assert_eq!(store.row("account.a"), wanted);
+        assert!(*store.rejected.lock().unwrap() > 0);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn audio_quota_must_leave_room_for_the_verdict_and_preserve_history() {
+    let r = unsupported("u");
+    let audio = json!({"results":[r.clone()]});
+    let verdict = json!({"next_at_ms":12,"verdict":"degraded"});
+    for spare in [0, 35] {
+        let store = Fake::default();
+        let (alerts, rx) = channel();
+        store
+            .write("account.a", None, json!({"next_at_ms":12}))
+            .await
+            .unwrap();
+        *store.available.lock().unwrap() =
+            Some(audio.to_string().len() + verdict.to_string().len() + spare);
+        save_live(&store, &alerts, "a", &r, Some("degraded"), Check::Audio)
+            .await
+            .unwrap();
+        assert_eq!(store.row("audio.a"), audio);
+        assert_eq!(store.row("account.a"), verdict);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn true_business_quota_error_is_not_masked_and_never_sends() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    *store.available.lock().unwrap() = Some(10);
+    let error = save_live(&store, &alerts, "a", &candy("r.0"), None, manual("r", 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Capacity);
+    assert_eq!(store.row("account.a"), json!({}));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn hard_limit_reclaims_only_oldest_metadata_never_business_data() {
+    let r = candy("x.0");
+    let delta = r.to_string().len() + 1;
+    let old = json!(["a".repeat(32), "b".repeat(32)]);
+    for spare in [0, 85] {
+        let store = Fake::default();
+        let (alerts, rx) = channel();
+        let mut before = large_history(262144 - delta - spare);
+        if spare > 0 {
+            before[CLAIMS] = old.clone();
+        }
+        store
+            .write("account.a", None, before.clone())
+            .await
+            .unwrap();
+        save_live(&store, &alerts, "a", &r, None, manual("x", 1))
+            .await
+            .unwrap();
+        let after = store.row("account.a");
+        assert_eq!(after.to_string().len(), 262144);
+        assert_eq!(*store.rejected.lock().unwrap(), 0);
+        if spare > 0 {
+            let card = rx.try_recv().unwrap();
+            assert_eq!(after[CLAIMS], json!(["b".repeat(32), card.uuid]));
+        } else {
+            assert!(after.get(CLAIMS).is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        merge_history(&mut before, std::slice::from_ref(&r));
+        assert_eq!(public_state(after), public_state(before));
+    }
+}
+
+#[tokio::test]
+async fn quota_conflict_then_compact_once_commits_and_notifies_once() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    let mut existing = json!({"next_at_ms":42});
+    existing[CLAIMS] = json!(["a".repeat(32), "b".repeat(32)]);
+    store
+        .write("account.a", None, existing.clone())
+        .await
+        .unwrap();
+    let mut r = candy("inspection.101.0");
+    r["inspection"] = json!(true);
+    existing["verdict"] = json!("degraded");
+    existing["results"] = json!([r.clone()]);
+    *store.available.lock().unwrap() = Some(existing.to_string().len());
+    *store.conflict_after_capacity.lock().unwrap() = true;
+    save_live(&store, &alerts, "a", &r, Some("degraded"), auto())
+        .await
+        .unwrap();
+    let card = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    existing[CLAIMS] = json!(["b".repeat(32), card.uuid]);
+    existing["next_at_ms"] = json!(77);
+    assert_eq!(store.row("account.a"), existing);
+    assert_eq!(*store.rejected.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn audio_history_can_reclaim_old_account_metadata_under_shared_quota() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    let r = unsupported("u");
+    let mut before = json!({"next_at_ms":77,"verdict":"degraded"});
+    before[CLAIMS] = json!(["a".repeat(32), "b".repeat(32), "c".repeat(32)]);
+    store
+        .write("account.a", None, before.clone())
+        .await
+        .unwrap();
+    let audio = json!({"results":[r.clone()]});
+    *store.available.lock().unwrap() =
+        Some(before.to_string().len() + audio.to_string().len() - 35);
+    save_live(&store, &alerts, "a", &r, Some("degraded"), Check::Audio)
+        .await
+        .unwrap();
+    let card = rx.try_recv().unwrap();
+    before[CLAIMS] = json!(["c".repeat(32), card.uuid]);
+    assert_eq!(store.row("audio.a"), audio);
+    assert_eq!(store.row("account.a"), before);
+    assert_eq!(*store.rejected.lock().unwrap(), 2);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn deadline_update_has_priority_over_optional_metadata() {
+    let store = Fake::default();
+    let mut row = json!({"inspection_enabled":true,"verdict":"degraded","results":[candy("x.0")]});
+    row[CLAIMS] = json!(["a".repeat(32)]);
+    store.write("account.a", None, row.clone()).await.unwrap();
+    *store.available.lock().unwrap() = Some(row.to_string().len());
+    row["next_at_ms"] = json!(1_800_000_000_000i64);
+    let (_, card) = write_account(row.clone(), None, None, |v| {
+        store.write("account.a", Some(1), v)
+    })
+    .await
+    .unwrap();
+    assert!(card.is_none());
+    assert_eq!(store.row("account.a"), public_state(row));
+    assert_eq!(*store.rejected.lock().unwrap(), 1);
 }

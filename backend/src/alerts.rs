@@ -21,6 +21,7 @@ pub enum Reason {
     Audio,
 }
 
+#[derive(Clone)]
 pub struct Card {
     pub uuid: String,
     pub content: Value,

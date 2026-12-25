@@ -31,14 +31,13 @@ pub fn import_history(saved: &mut Value, records: &[Value]) {
         }
     }
     merge_history(saved, &incoming);
-    fit_metadata(saved);
 }
 
 pub fn public_state(mut row: Value) -> Value {
     if let Some(o) = row.as_object_mut() {
         o.remove(CLAIMS);
     }
-    if let Some(records) = row["results"].as_array_mut() {
+    if let Some(records) = row.get_mut("results").and_then(Value::as_array_mut) {
         for r in records {
             if let Some(o) = r.as_object_mut() {
                 o.remove(SIZE);
@@ -97,8 +96,8 @@ fn candidate(
     }
 }
 
-// A bounded per-account/mode ledger outlives the 20 visible records. Persist
-// the claim in the result CAS, never perform I/O inside a failed CAS attempt.
+// Keep the most recent claims across both modes on the account. For audio
+// the verdict CAS is the final business write, not the earlier history CAS.
 fn claim(row: &mut Value, card: &Card) -> bool {
     let mut ids = row[CLAIMS].as_array().cloned().unwrap_or_default();
     if ids.iter().any(|s| s == &card.uuid) {
@@ -110,22 +109,119 @@ fn claim(row: &mut Value, card: &Card) -> bool {
     true
 }
 
-// Prefer saving the original result to retaining extra metadata when near
-// the host's maximumValueBytes. Leave room for verdict and deadline updates.
-fn fit_metadata(row: &mut Value) {
-    const SOFT_LIMIT: usize = 262144 - 512;
-    if row.to_string().len() > SOFT_LIMIT {
-        row.as_object_mut().unwrap().remove(CLAIMS);
-        if row.to_string().len() > SOFT_LIMIT {
-            if let Some(records) = row["results"].as_array_mut() {
-                for r in records {
-                    if let Some(o) = r.as_object_mut() {
-                        o.remove(SIZE);
-                    }
-                }
+fn round_of(r: &Value) -> Option<&str> {
+    r["run_id"]
+        .as_str()?
+        .rsplit_once('.')
+        .map(|(round, _)| round)
+}
+
+// Remove one optional item, oldest first. Protect the active manual round
+// and the newest claim until unrelated metadata has been exhausted.
+// Return the exact reduction in compact JSON bytes, not a character count.
+fn shed(row: &mut Value, active: Option<&str>, include_protected: bool) -> Option<usize> {
+    if let Some(ids) = row.get_mut(CLAIMS).and_then(Value::as_array_mut)
+        && ids.len() > 1
+    {
+        return Some(ids.remove(0).to_string().len() + 1);
+    }
+    if let Some(records) = row.get_mut("results").and_then(Value::as_array_mut) {
+        for r in records {
+            if active.is_some() && round_of(r) == active {
+                continue;
+            }
+            if let Some(size) = r.as_object_mut().and_then(|o| o.remove(SIZE)) {
+                // Each native result also contains run_id, time, status, ...
+                return Some(SIZE.len() + 4 + size.to_string().len());
             }
         }
     }
+    if !include_protected {
+        return None;
+    }
+    // During a live partial round this last claim belongs to a different
+    // result; preserve the active evidence as long as possible.
+    if let Some(ids) = row.as_object_mut()?.remove(CLAIMS) {
+        return Some(CLAIMS.len() + 4 + ids.to_string().len());
+    }
+    if active.is_some() {
+        return shed(row, None, true);
+    }
+    None
+}
+
+const MAX_VALUE_BYTES: usize = 262144;
+
+fn fit_metadata(row: &mut Value, active: Option<&str>) {
+    let mut bytes = row.to_string().len();
+    while bytes > MAX_VALUE_BYTES {
+        let Some(freed) = shed(row, active, true) else {
+            break;
+        };
+        bytes = bytes.saturating_sub(freed);
+    }
+}
+
+// Namespace headroom is unknown. On a definite Capacity rejection first
+// try one eviction, then retain only the protected evidence/latest claim,
+// finally try business data alone. No request per stored fingerprint.
+fn compact(row: &mut Value, active: Option<&str>, retry: usize) -> bool {
+    if retry == 0 {
+        return shed(row, active, true).is_some();
+    }
+    if retry == 1 && shed(row, active, false).is_some() {
+        while shed(row, active, false).is_some() {}
+        return true;
+    }
+    let mut changed = false;
+    while shed(row, active, true).is_some() {
+        changed = true
+    }
+    changed
+}
+
+fn claimed(row: &Value, card: &Card) -> bool {
+    row[CLAIMS]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == &card.uuid))
+}
+
+// The closure captures a fixed expected version. A conflict escapes to
+// the caller's read/merge loop. Only a claim actually saved may be sent.
+async fn write_account<T, F>(
+    mut row: Value,
+    active: Option<&str>,
+    pending: Option<Card>,
+    mut write: impl FnMut(Value) -> F,
+) -> Result<(T, Option<Card>), PluginFault>
+where
+    F: Future<Output = Result<T, PluginFault>>,
+{
+    let pending = pending.filter(|c| claim(&mut row, c));
+    fit_metadata(&mut row, active);
+    let mut retry = 0;
+    loop {
+        match write(row.clone()).await {
+            Ok(v) => return Ok((v, pending.filter(|c| claimed(&row, c)))),
+            Err(e) if e.code == ErrorCode::Capacity && compact(&mut row, active, retry) => {
+                retry += 1
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// Deadline, settings-toggle and import writes can also encounter metadata
+// left by earlier detections. They cannot create a notification.
+pub async fn put_account(
+    host: &HostClient,
+    key: &str,
+    version: Option<u64>,
+    row: Value,
+) -> Result<u64, PluginFault> {
+    write_account(row, None, None, |value| put(host, key, version, value))
+        .await
+        .map(|(v, _)| v)
 }
 
 pub(crate) trait Store {
@@ -158,6 +254,7 @@ pub async fn save_live(
     };
     let mut record = result.clone();
     if alerts.enabled()
+        && is_wrong(result)
         && let Check::Manual { runs, .. } = check
     {
         record[SIZE] = json!(runs);
@@ -171,31 +268,53 @@ pub async fn save_live(
             return Ok(());
         }
         merge_history(&mut row, std::slice::from_ref(&record));
-        if !audio && let Some(verdict) = verdict {
-            row["verdict"] = json!(verdict);
-        }
         let history = row["results"].as_array().unwrap();
         let pending = if alerts.enabled() && history.contains(&record) {
-            candidate(id, &record, verdict, &check, history).filter(|card| claim(&mut row, card))
+            candidate(id, &record, verdict, &check, history)
         } else {
             None
         };
-        fit_metadata(&mut row);
-        match store.write(&key, v, row).await {
-            Ok(()) => {
-                // Audio has a second, separately versioned account write.
-                // Partial saves and lost CAS races must never emit a DM.
-                if audio && let Some(v) = verdict {
-                    save_verdict(store, id, v).await?;
-                }
-                if let Some(card) = pending {
-                    alerts.submit(card);
-                }
-                return Ok(());
+
+        let saved = if audio {
+            // Do not spend shared quota on an audio claim before saving the
+            // verdict. A failed second write must not send or be replayed.
+            save_audio_history(store, id, &key, v, row, pending).await
+        } else {
+            if let Some(verdict) = verdict {
+                row["verdict"] = json!(verdict);
             }
+            let mut active = None;
+            if let Check::Manual { round, runs } = check {
+                if record["run_id"] == format!("{round}.{}", runs.saturating_sub(1)) {
+                    // Once closed, the durable claim replaces the temporary
+                    // provenance; a replay is not a new last write.
+                    for r in row["results"].as_array_mut().unwrap() {
+                        if round_of(r) == Some(round)
+                            && let Some(o) = r.as_object_mut()
+                        {
+                            o.remove(SIZE);
+                        }
+                    }
+                } else {
+                    active = Some(round)
+                }
+            }
+            write_account(row, active, pending, |value| store.write(&key, v, value))
+                .await
+                .map(|(_, card)| card)
+        };
+        let mut card = match saved {
+            Ok(card) => card,
             Err(e) if e.code == ErrorCode::Conflict => continue,
             Err(e) => return Err(e),
+        };
+        if audio && let Some(verdict) = verdict {
+            card = save_verdict(store, id, verdict, card).await?;
         }
+        if let Some(card) = card {
+            alerts.submit(card);
+        }
+        return Ok(());
     }
     Err(PluginFault::new(
         ErrorCode::Conflict,
@@ -207,13 +326,55 @@ pub async fn save_live(
     ))
 }
 
-async fn save_verdict(store: &impl Store, id: &str, verdict: &str) -> Result<(), PluginFault> {
+// An existing ledger on this account may already occupy the last bytes
+// of the shared namespace. Never change other accounts or trim history.
+async fn save_audio_history(
+    store: &impl Store,
+    id: &str,
+    key: &str,
+    v: Option<u64>,
+    row: Value,
+    mut pending: Option<Card>,
+) -> Result<Option<Card>, PluginFault> {
+    let mut retry = 0;
+    loop {
+        match store.write(key, v, row.clone()).await {
+            Ok(()) => return Ok(pending),
+            Err(e)
+                if e.code == ErrorCode::Capacity
+                    && row.to_string().len() <= MAX_VALUE_BYTES
+                    && retry < 3 =>
+            {
+                let account = account_key(id);
+                let (version, mut old) = store.read(&account).await?;
+                pending = pending.filter(|c| !claimed(&old, c));
+                if !compact(&mut old, None, retry) {
+                    return Err(e);
+                }
+                store.write(&account, version, old).await?;
+                retry += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn save_verdict(
+    store: &impl Store,
+    id: &str,
+    verdict: &str,
+    pending: Option<Card>,
+) -> Result<Option<Card>, PluginFault> {
     let key = account_key(id);
     for _ in 0..5 {
         let (v, mut row) = store.read(&key).await?;
         row["verdict"] = json!(verdict);
-        match store.write(&key, v, row).await {
-            Ok(()) => return Ok(()),
+        match write_account(row, None, pending.clone(), |value| {
+            store.write(&key, v, value)
+        })
+        .await
+        {
+            Ok(((), card)) => return Ok(card),
             Err(e) if e.code == ErrorCode::Conflict => continue,
             Err(e) => return Err(e),
         }

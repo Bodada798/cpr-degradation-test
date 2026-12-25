@@ -124,3 +124,28 @@ fn worker_is_nonblocking_and_survives_failed_delivery() {
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
     go.send(()).unwrap();
 }
+
+#[test]
+fn token_success_does_not_hide_message_rejection_or_malformed_reply() {
+    let cfg=Config::parse(&json!({"feishu_app_id":"cli_dummytest","feishu_app_secret":"not-used","feishu_user_open_id":"ou_dummytest"})).unwrap();
+    for reply in [
+        json!({"code":1}),
+        json!({"code":"0"}),
+        json!({"code":null}),
+        json!({}),
+        json!([]),
+    ] {
+        let mut calls = 0;
+        let result = cfg.deliver(&sample(), |url, token, _| {
+            calls += 1;
+            if url == TOKEN_URL {
+                return Ok(json!({"code":0,"tenant_access_token":"fake-token"}));
+            }
+            assert_eq!(url, MESSAGE_URL);
+            assert_eq!(token, Some("fake-token"));
+            Ok(reply.clone())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+    }
+}

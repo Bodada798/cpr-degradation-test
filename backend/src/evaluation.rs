@@ -3,7 +3,7 @@ use crate::{
     RunKind, Running,
     alerts::Alerts,
     audio, pelican,
-    results::{Check, import_history, is_wrong, public_state, save_live},
+    results::{Check, import_history, is_wrong, public_state, put_account, save_live},
     state::*,
     window::InspectionWindow,
 };
@@ -362,7 +362,7 @@ async fn write_deadline(
             }
             _ => {}
         }
-        match put(host, &key, v, saved).await {
+        match put_account(host, &key, v, saved).await {
             Ok(_) => return Ok(()),
             Err(e) if e.code == ErrorCode::Conflict => continue,
             Err(e) => return Err(e),
@@ -546,7 +546,7 @@ async fn route(
                     .as_bool()
                     .ok_or_else(|| fault("开关值无效"))?
             );
-            let v = put(host, &account_key(id), version, state).await?;
+            let v = put_account(host, &account_key(id), version, state).await?;
             Ok(json!({"version":v}))
         }
         ("POST", "run") => {
@@ -725,7 +725,7 @@ async fn route(
                     saved["verdict"] = e["verdict"].clone();
                 }
                 saved["source_account_id"] = e["source_account_id"].clone();
-                put(host, &account_key(id), version, saved).await?;
+                put_account(host, &account_key(id), version, saved).await?;
                 imported += 1;
             }
             Ok(json!({"imported_accounts":imported}))
