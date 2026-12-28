@@ -6,6 +6,7 @@
   在 <a href="https://github.com/zyycn/codex-proxy-rs">Codex Proxy RS</a> 里对比多个账号的答题表现、绘图效果和音频支持情况。
 </p>
 <p align="center">
+  <a href="#直接安装">直接安装</a> ·
   <a href="#从源码安装">从源码安装</a> ·
   <a href="#第一次测试">第一次测试</a> ·
   <a href="#如何判读">如何判读</a> ·
@@ -35,6 +36,14 @@
 
 > [!NOTE]
 > 单次答错或拒收音频不能证明模型被替换。比较账号时，先固定模型和推理强度，再展开历史检查回答、耗时和 Token 用量。
+
+## 直接安装
+
+[**下载 Linux 安装包**](https://github.com/Bodada798/cpr-degradation-test/releases/latest) · [构建记录](https://github.com/Bodada798/cpr-degradation-test/actions/workflows/release.yml)
+
+适用基线：CPR v3.70.0 / RPC v9，Linux GNU。在 CPR 所在机器运行 `uname -m` 查看架构：Intel / AMD 64 位选 `x86_64`，ARM64 选 `aarch64`。默认下载以 `community.degradation-test-` 开头的普通包；需要控制 API 才选 `api-hours-` 增强包，详见[内置服务时段](#内置服务时段)。两种包只安装一种。
+
+下载对应的 `.tar.gz` 和同名 `.sha256` 到同一空目录，执行 `sha256sum -c *.tar.gz.sha256`。核对通过后，直接将 **插件压缩包** 导入 CPR 插件管理，确认权限并启用。不要解压，也不要选 GitHub 自动生成的 Source code。
 
 ## 从源码安装
 
@@ -110,6 +119,13 @@ cpr-plugin package \
 
 ## 内置服务时段
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hours-dark.png">
+  <img src="docs/images/hours-light.png" width="100%" alt="内置服务时段（增强版）">
+</picture>
+
+<sub>截图来自插件管理页，使用模拟数据，不代表真实运行记录。</sub>
+
 打开「设置 → 内置服务时段」。无需系统服务、Python、网关或套接字。新安装默认不限制时间；自动巡检仍需单独启用。时段单独保存到宿主的插件私有状态，不依赖已选 Key。首次从旧版升级请核对时段：未配置外部连接时不沿用旧版备用窗口。
 
 - 设置暂停和恢复时间、暂停开始日、固定 UTC 偏移（不自动切换夏令时）。例如只选择周五，23:00 至 07:00 表示周五 23:00 起暂停，周六 07:00 恢复。
@@ -153,3 +169,7 @@ python3 test_gateway.py
 账号、客户端 Key 和模型调用由宿主管理。管理页以记录 ID 的 SHA-256 前 10 位作为显示别名，不解析姓名或邮箱。为选中目标，管理接口仍传递记录 ID。历史记录可能包含模型回答及生成的页面。请限制访问权限；分享截图或提交问题前，先核对并遮盖敏感内容。
 
 本项目采用 [GPL-3.0-only](LICENSE)。糖果题、判定逻辑及部分界面样式参考 [Nanboom233/codex-candy-eval](https://github.com/Nanboom233/codex-candy-eval) 和 Sub2API 实现。保留原许可文本：[糖果测试](LICENSE.candy-upstream) · [上游](LICENSE.upstream) · [界面](LICENSE.ui)。[宿主 SDK](https://github.com/zyycn/codex-proxy-rs) 和 [UI 组件库](https://github.com/zyycn/codex-proxy-ui) 遵循各自许可。
+
+## 维护者发布
+
+同步更新清单、Cargo 包和锁文件中的版本，并更新增强版清单与前端版本。推送与版本一致的 `v主.次.补丁` 标签后，GitHub Actions 在两个原生 Linux 环境分别测试、构建和校验。两边都通过才会创建 Release。手动运行 **Linux packages** 只生成 Actions 构建产物，不发布。

@@ -1,0 +1,145 @@
+name: Linux packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      ARCH: ${{ matrix.arch }}
+      CARGO_NET_RETRY: '5'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify architecture and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+          manifest = json.loads(Path('plugin.json').read_text())
+          version = manifest['version']
+          assert re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+', version)
+          assert manifest['name'] == 'degradation-test'
+          assert tomllib.loads(Path('backend/Cargo.toml').read_text())['package']['version'] == version
+          for path in ('frontend/package.json', 'plugin-hours.json'):
+              assert json.loads(Path(path).read_text())['version'] == version
+          if os.environ['GITHUB_REF_TYPE'] == 'tag':
+              assert os.environ['GITHUB_REF_NAME'] == 'v' + version, 'Tag does not match plugin.json'
+          PY
+      - name: Get CPR v3.70.0 packaging CLI source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: zyycn/codex-proxy-rs
+          ref: e110812fe1b6726459ce709ec11e7cb4f59c9643
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build and test the UI
+        working-directory: frontend
+        run: |
+          npm install --global pnpm@11.7.0
+          pnpm install --frozen-lockfile
+          node --test tests/*.test.mjs
+          pnpm run build
+      - name: Test, build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build --locked --release --manifest-path upstream/backend/apps/plugin-cli/Cargo.toml --bin cpr-plugin
+          target="$ARCH-unknown-linux-gnu"
+          mkdir -p dist
+          package() {
+            local manifest="$1" prefix="$2"
+            shift 2
+            cargo test --manifest-path backend/Cargo.toml --locked "$@"
+            cargo build --manifest-path backend/Cargo.toml --release --locked "$@"
+            "$CARGO_TARGET_DIR/release/cpr-plugin" package \
+              --manifest "$manifest" --binary "$CARGO_TARGET_DIR/release/degradation-test" \
+              --target "$target" --resource-map web=frontend/dist --output-dir "out-$prefix"
+            local files=("out-$prefix"/*.tar.gz)
+            test "${#files[@]}" = 1
+            (cd "out-$prefix" && sha256sum -c *.sha256)
+            local file="$prefix${files[0]##*/}"
+            cp "${files[0]}" "dist/$file"
+            (cd dist && sha256sum "$file" > "$file.sha256")
+            tar -xOf "dist/$file" plugin.json | jq -e --arg arch "$ARCH" \
+              '.package.protocolVersion == 9 and .package.target.os == "linux" and .package.target.architecture == $arch'
+          }
+          package plugin.json ''
+          package plugin-hours.json api-hours- --features api-hours
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both architectures and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          for arch in x86_64 aarch64; do
+            for prefix in '' api-hours-; do
+              file="${prefix}community.degradation-test-${GITHUB_REF_NAME#v}-$arch-unknown-linux-gnu.tar.gz"
+              test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+            done
+          done
+          assets=(*.tar.gz *.tar.gz.sha256)
+          test "${#assets[@]}" = 8
+          cat > notes.md <<'NOTES'
+          **CPR v3.70.0 · RPC v9 · Linux GNU**
+
+          - Intel / AMD 64 位选择 `x86_64`；ARM 64 位选择 `aarch64`。
+          - 下载下方插件包和同名 `.sha256` 校验文件，运行 `sha256sum -c *.tar.gz.sha256`，校验通过后将插件包直接导入 CPR。不要下载 GitHub 自动生成的 Source code。
+          - 默认选 `community.degradation-test-…` 普通版，无需外部网关。只有需要绑定 HTTP 中间件暂停 API 时才选 `api-hours-…` 增强版。两种包二选一。
+
+          [使用说明与界面预览](https://github.com/Bodada798/cpr-degradation-test#readme)
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "降智测试 $GITHUB_REF_NAME" --notes-file notes.md "${assets[@]}"
