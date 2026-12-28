@@ -56,6 +56,10 @@ fn safe_label(s: &str) -> bool {
         .any(|p| s.to_ascii_lowercase().starts_with(p))
 }
 
+pub(crate) fn anonymous(id: &str) -> String {
+    format!("#{}", &fingerprint(id)[..10])
+}
+
 impl Card {
     pub fn build(account: &str, run: &str, reason: Reason, result: &Value) -> Option<Self> {
         let (kind, label, why) = match reason {
@@ -71,11 +75,7 @@ impl Card {
             ),
         };
         let uuid = fingerprint(&json!([kind, account, run]).to_string());
-        let id = if safe_label(account) {
-            account.to_owned()
-        } else {
-            format!("匿名编号 {}", &fingerprint(account)[..12])
-        };
+        let id = anonymous(account);
         let model = result["model"]
             .as_str()
             .filter(|s| safe_label(s))

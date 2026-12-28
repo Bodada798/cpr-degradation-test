@@ -1,159 +1,123 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { request, type Settings } from './api'
+import { request } from './api'
 import UiIcon from './UiIcon.vue'
 
 interface Hours {
+  version: number
   enabled: boolean
   start: string
   end: string
-  version: number
+  external: boolean
+  can_gate?: boolean
+  gate?: boolean
+  days?: number
+  offset?: number
   jitter_minutes?: number
-  effective_start?: string
-  effective_end?: string
-  effective_date?: string
-  paused_now?: boolean
 }
-
-const props = defineProps<{ fallback: Pick<Settings, 'inspection_start' | 'inspection_end'> }>()
 const emit = defineEmits<{ updated: [] }>()
-const DAY_MINUTES = 24 * 60
 const current = ref<Hours>()
 const draft = ref<Hours>()
 const busy = ref(false)
 const error = ref('')
 const saved = ref(false)
-
-function toMinutes(hhmm?: string): number | null {
-  if (!hhmm || !/^\d{2}:\d{2}$/.test(hhmm)) return null
-  const [h, m] = hhmm.split(':').map(Number)
-  return h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : null
+const confirmed = ref(false)
+const week = ['一','二','三','四','五','六','日']
+const offsets = Array.from({length:105}, (_, i) => i * 15 - 720)
+function zone(n: number) {
+  const a = Math.abs(n)
+  return 'UTC' + (n < 0 ? '−' : '+') + String(Math.floor(a/60)).padStart(2,'0') + ':' + String(a%60).padStart(2,'0')
 }
-
-const jitter = computed(() => draft.value?.jitter_minutes ?? current.value?.jitter_minutes ?? 30)
-
-// This is the plugin fallback, not a claim about the gateway's current state.
-const fallbackWindow = computed(() => {
-  const { inspection_start: start, inspection_end: end } = props.fallback
-  if (toMinutes(start) === null || toMinutes(end) === null || start === end) return '全天'
-  return start + ' 至' + (start > end ? '次日 ' : ' ') + end + '（起止时间每日各浮动 ±30 分钟）'
+const changed = computed(() => JSON.stringify(current.value) !== JSON.stringify(draft.value))
+const valid = computed(() => {
+  const d = draft.value
+  return !!d && (!d.enabled || !!(d.start && d.end && d.start !== d.end && (d.external || d.days)))
 })
-const optionalGatewayMissing = computed(() => !current.value && error.value.startsWith('无法连接中转网关'))
-
-const changed = computed(() => {
-  if (!draft.value || !current.value) return false
-  return (
-    draft.value.enabled !== current.value.enabled ||
-    draft.value.start !== current.value.start ||
-    draft.value.end !== current.value.end
-  )
-})
-
-const gapError = computed(() => {
-  if (!draft.value) return ''
-  const s = toMinutes(draft.value.start)
-  const e = toMinutes(draft.value.end)
-  if (s === null || e === null) return '请填写有效的暂停和恢复时间（HH:MM）。'
-  if (s === e) return '请填写不同的暂停和恢复时间。'
-  const pauseLen = (e - s + DAY_MINUTES) % DAY_MINUTES
-  const openLen = DAY_MINUTES - pauseLen
-  const minGap = jitter.value * 2 + 1
-  if (pauseLen < minGap || openLen < minGap) {
-    return `因每日起止时间会在 ±${jitter.value} 分钟内随机浮动，暂停与开放时长均须大于 ${minGap - 1} 分钟。`
-  }
-  return ''
-})
-
-const valid = computed(() => !!draft.value && !gapError.value)
-
-function summary(h: Hours) {
-  if (!h.enabled) return '全天开放（中转服务与自动巡检均全天允许）'
-  const j = h.jitter_minutes ?? 30
-  const base = '每天 ' + h.start + ' 至' + (h.start > h.end ? '次日 ' : ' ') + h.end + ' 暂停'
-  const jitterNote = j > 0 ? `（每日 ±${j} 分钟随机浮动）` : ''
-  return base + jitterNote
+function summary(d: Hours) {
+  if (!d.enabled) return '不限时段'
+  const days = d.external || d.days === 127 ? '每天' : '周' + week.filter((_,i) => (d.days ?? 0) & (1<<i)).join('、')
+  return days + ' ' + d.start + ' 至 ' + (d.start>d.end ? '次日 ' : '') + d.end + ' 暂停 · ' +
+    (d.external ? '北京时间，浮动 ±' + (d.jitter_minutes ?? 30) + ' 分钟' : zone(d.offset ?? 480))
 }
-
-function effectiveSummary(h: Hours) {
-  if (!h.enabled || !h.effective_start || !h.effective_end) return ''
-  const cross = h.effective_start > h.effective_end ? '次日 ' : ''
-  const state = h.paused_now ? ' · 当前暂停中' : ''
-  const dateLabel = h.effective_date ? `${h.effective_date} ` : ''
-  return `${dateLabel}${h.effective_start} 至 ${cross}${h.effective_end} 暂停${state}`
+function toggle(i: number) {
+  if (draft.value) draft.value.days = (draft.value.days ?? 0) ^ (1<<i)
 }
-
 async function sync(save = false) {
   if (busy.value || (save && !valid.value)) return
+  const d = draft.value?.enabled === false && current.value
+    ? { ...current.value, enabled: false, gate: false } : draft.value
+  if (save && d?.enabled && d.gate && !confirmed.value) return
   busy.value = true
   error.value = ''
   saved.value = false
   try {
-    const payload = save && draft.value
-      ? {
-          enabled: draft.value.enabled,
-          start: draft.value.start,
-          end: draft.value.end,
-          version: draft.value.version,
-          jitter_minutes: jitter.value,
-        }
-      : undefined
+    const payload = save && d ? {
+      version:d.version, enabled:d.enabled, start:d.start, end:d.end,
+      ...(d.external ? {jitter_minutes:d.jitter_minutes ?? 30} : {days:d.days, offset:d.offset, gate:!!d.can_gate && !!d.gate}),
+    } : undefined
     const hours = await request<Hours>('relay-hours', payload)
+    if (!hours.can_gate) hours.gate = false
     current.value = hours
-    draft.value = { ...hours }
+    draft.value = {...hours}
+    confirmed.value = false
     saved.value = save
     if (save) emit('updated')
   } catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }
-
 onMounted(() => sync())
-defineExpose({ refresh: () => { if (!changed.value) void sync() } })
+defineExpose({refresh: () => { if (!changed.value) void sync() }})
 </script>
 
 <template>
   <form class="card settings-card" @submit.prevent="sync(true)">
     <div class="settings-card-header">
-      <h2>中转服务时间段（可选）</h2>
+      <h2>{{ draft?.external ? '外部网关时段' : '内置服务时段' }}</h2>
       <label v-if="draft" class="switch">
-        <input v-model="draft.enabled" type="checkbox" role="switch" aria-label="定时暂停中转" :disabled="busy" />
-        <span>{{ draft.enabled ? '定时暂停' : '全天开放' }}</span>
+        <input v-model="draft.enabled" type="checkbox" role="switch" :disabled="busy">
+        <span>定时暂停</span>
       </label>
     </div>
     <div class="settings-card-body settings-grid">
-      <p v-if="current" class="settings-span" style="margin:0" role="status">
-        {{ saved && !changed ? '已保存 · ' : '' }}{{ error || busy ? '上次读取' : '当前生效' }}（北京时间）：<b>{{ summary(current) }}</b>
-        <template v-if="current.enabled && effectiveSummary(current)">
-          <br /><span class="meta">本周期实际随机时段：<b>{{ effectiveSummary(current) }}</b></span>
-        </template>
+      <p v-if="current" class="settings-span" role="status">
+        {{ saved && !changed ? '已保存' : '上次读取' }}：<b>{{ summary(current) }}</b>
       </p>
       <template v-if="draft">
-        <label class="field"><span>暂停时间（基准 · 北京时间）</span>
-          <input v-model="draft.start" type="time" step="60" required aria-label="中转暂停时间" :disabled="busy || !draft.enabled" />
-        </label>
-        <label class="field"><span>恢复时间（基准 · 北京时间）</span>
-          <input v-model="draft.end" type="time" step="60" required aria-label="中转恢复时间" :disabled="busy || !draft.enabled" />
-        </label>
-        <p class="settings-note settings-span" aria-live="polite">
-          <b v-if="gapError">{{ gapError }}</b>
-          <b v-else-if="changed">保存后：{{ summary(draft) }}。</b>
-          开启定时暂停后，每天的暂停与恢复时间会在基准值的 <b>±{{ jitter }} 分钟</b> 内自动随机浮动；该时间段同时作用于中转网关 API 请求和下方的自动巡检（暂停时段内断开中转连接且不发起自动巡检）。
-        </p>
+        <template v-if="draft.enabled">
+          <label class="field"><span>暂停时间</span><input type="time" v-model="draft.start" required :disabled="busy"></label>
+          <label class="field"><span>恢复时间</span><input type="time" v-model="draft.end" required :disabled="busy"></label>
+          <template v-if="!draft.external">
+            <label class="field"><span>固定时区（不自动切换夏令时）</span>
+              <select v-model="draft.offset" :disabled="busy"><option v-for="n in offsets" :value="n" :key="n">{{ zone(n) }}</option></select>
+            </label>
+            <div class="settings-span days" role="group" aria-label="暂停开始日">
+              <span>暂停开始日</span>
+              <button v-for="(day,i) in week" :key="day" type="button" class="btn"
+                :aria-pressed="!!((draft.days ?? 0) & (1<<i))" :disabled="busy" @click="toggle(i)">周{{ day }}</button>
+            </div>
+            <label v-if="draft.can_gate" class="settings-span">
+              <input v-model="draft.gate" type="checkbox" :disabled="busy"> 同时暂停新进入的 /v1 请求（须绑定 HTTP 中间件）
+            </label>
+          </template>
+          <label v-if="draft.can_gate && draft.gate && changed" class="settings-span"><input type="checkbox" v-model="confirmed"> 确认暂停期间新进入的匹配请求会收到 503</label>
+          <p v-if="!valid" class="settings-span detail-warning">请至少选择一天，暂停和恢复时间不能相同。</p>
+          <p v-else-if="changed" class="settings-span settings-note">保存后：{{ summary(draft) }}</p>
+        </template>
+        <p class="settings-span settings-note">{{ draft.external ? '使用外部网关，时段同时作用于中转服务和自动巡检。' :
+          draft.can_gate && draft.gate && draft.enabled ? '暂停自动巡检。已绑定的 HTTP 路径返回 503，不主动断开已有连接。' :
+          '仅控制新的自动巡检，不限制手动测试或其他 API。无需安装系统服务。' }}</p>
       </template>
-      <div v-if="optionalGatewayMissing" class="settings-span settings-note" role="status">
-        未连接中转网关。启用自动巡检后，插件使用备用时段：<b>{{ fallbackWindow }}</b>。
-        <details>
-          <summary>已部署网关但无法连接？</summary>
-          请检查网关服务、插件进程的 CPR_RELAY_SOCKET 路径和访问权限；使用容器时还需挂载控制套接字。
-        </details>
-      </div>
-      <p v-else-if="error" role="alert" class="settings-span detail-warning">{{ error }}</p>
+      <p v-if="error" role="alert" class="settings-span detail-warning">{{ error }}</p>
       <div class="settings-span settings-save">
-        <span v-if="busy" class="meta">{{ changed ? '正在保存…' : '正在读取…' }}</span>
-        <button v-if="error || changed" type="button" class="btn ghost" :disabled="busy" @click="sync()">{{ changed ? '放弃修改并重读' : '重新读取' }}</button>
-        <button v-if="draft" type="submit" class="btn" :disabled="busy || !valid || !changed">
-          <UiIcon name="save" />保存中转时间
-        </button>
+        <span v-if="busy">正在同步…</span>
+        <button type="button" class="btn ghost" :disabled="busy" @click="sync()">{{ changed ? '放弃修改并重读' : '重新读取' }}</button>
+        <button type="submit" class="btn" :disabled="busy || !valid || !changed || !!(draft?.enabled && draft.gate && !confirmed)"><UiIcon name="save" />保存时段</button>
       </div>
     </div>
   </form>
 </template>
+<style scoped>
+.days { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.days button[aria-pressed=false] { background:transparent; color:inherit; border:1px solid currentColor }
+.days button[aria-pressed=true] { background:#235fac;color:white }
+</style>

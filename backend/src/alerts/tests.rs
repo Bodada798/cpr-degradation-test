@@ -18,7 +18,7 @@ fn card_is_plain_minimal_and_beijing_time() {
     let c = sample();
     let s = c.content.to_string();
     for expected in [
-        "acc-12",
+        &anonymous("acc-12"),
         "糖果",
         "3",
         "降智",
@@ -29,7 +29,7 @@ fn card_is_plain_minimal_and_beijing_time() {
     ] {
         assert!(s.contains(expected), "{expected}");
     }
-    assert!(!s.contains("private") && !s.contains("markdown"));
+    assert!(!s.contains("acc-12") && !s.contains("private") && !s.contains("markdown"));
     assert_eq!(c.uuid, sample().uuid);
     let m = Card::build(
         "user@example.com",

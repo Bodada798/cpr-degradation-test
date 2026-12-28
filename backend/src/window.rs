@@ -1,6 +1,5 @@
-//! 统一中转服务与自动巡检时间段：支持每日 ±30 分钟确定性随机跳动，
-//! 与 gateway.py 使用完全一致的 SHA-256 偏移算法，保证中转网关与自动巡检严格对齐。
-
+//! 内置时段按暂停开始日和固定 UTC 偏移计算，不浮动。
+//! 兼容模式使用与外部网关 gateway.py 相同的每日浮动算法。
 use crate::state::fault;
 use chrono::{Datelike, Days, NaiveDate, TimeZone, Utc};
 use gateway_plugin_sdk::PluginFault;
@@ -152,6 +151,8 @@ pub struct InspectionWindow {
     pause_start: i64,
     pause_end: i64,
     jitter_minutes: i64,
+    days: u8,
+    shift_ms: i64,
 }
 
 impl InspectionWindow {
@@ -174,6 +175,8 @@ impl InspectionWindow {
             pause_start: start,
             pause_end: end,
             jitter_minutes: jitter,
+            days: 127,
+            shift_ms: 0,
         })
     }
 
@@ -191,15 +194,34 @@ impl InspectionWindow {
             pause_start: allow_end,
             pause_end: allow_start,
             jitter_minutes: DEFAULT_JITTER_MINUTES,
+            days: 127,
+            shift_ms: 0,
         })
     }
 
+    pub fn native(v: &Value) -> Result<Self, PluginFault> {
+        let days = v["days"]
+            .as_u64()
+            .filter(|v| (1..=127).contains(v))
+            .ok_or_else(|| fault("至少选择一天"))?;
+        let offset = v["offset"]
+            .as_i64()
+            .filter(|n| (-720..=840).contains(n) && n % 15 == 0)
+            .ok_or_else(|| fault("时区偏移无效"))?;
+        let mut w = Self::from_relay_hours(v)?;
+        w.days = days as u8;
+        w.shift_ms = (offset - 480) * MINUTE_MS;
+        w.jitter_minutes = 0;
+        Ok(w)
+    }
     pub fn always_open() -> Self {
         Self {
             pause_enabled: false,
             pause_start: 60,
             pause_end: 420,
             jitter_minutes: DEFAULT_JITTER_MINUTES,
+            days: 127,
+            shift_ms: 0,
         }
     }
 
@@ -223,14 +245,18 @@ impl InspectionWindow {
         if !self.pause_enabled {
             return at_ms;
         }
-        let today = beijing_date(at_ms);
+        let today = beijing_date(at_ms + self.shift_ms);
         let days = [
             today.checked_sub_days(Days::new(1)),
             Some(today),
             today.checked_add_days(Days::new(1)),
         ];
         for date in days.into_iter().flatten() {
-            let (start_ms, end_ms) = self.pause_interval_ms(date);
+            if self.days & (1 << date.weekday().num_days_from_monday()) == 0 {
+                continue;
+            }
+            let (s, e) = self.pause_interval_ms(date);
+            let (start_ms, end_ms) = (s - self.shift_ms, e - self.shift_ms);
             if at_ms >= start_ms && at_ms < end_ms {
                 return end_ms;
             }

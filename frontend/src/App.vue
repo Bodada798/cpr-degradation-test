@@ -47,7 +47,7 @@ const inspectionModeOptions: { value: InspectionMode; label: string }[] = [
 const inspectionModeLabel = (mode?: string) => inspectionModeOptions.find(o => o.value === mode)?.label || '糖果题'
 const keyOptions = computed(() => (snapshot.value?.keys || []).filter(k => k.enabled).map(k => ({ value:k.id,label:k.name })))
 const effortOptions = ['none','minimal','low','medium','high','xhigh','max'].map(value => ({value,label:value}))
-const accounts = computed(() => (snapshot.value?.accounts || []).filter(a => (!draft.group_id || a.group_ids.includes(draft.group_id)) && `${a.name} ${a.email || ''}`.toLowerCase().includes(search.value.toLowerCase())))
+const accounts = computed(() => (snapshot.value?.accounts || []).filter(a => (!draft.group_id || a.group_ids.includes(draft.group_id)) && a.name.toLowerCase().includes(search.value.toLowerCase())))
 const groupOptions = computed(() => [{value:'',label:'全部 OpenAI 分组'}, ...[...new Set(snapshot.value?.accounts.flatMap(a=>a.group_ids) || [])].map(id=>({value:id,label:id===snapshot.value?.settings.group_id?'OpenAI':id}))])
 const busyAccount = (a:Account) => a.running || a.pelican_running || a.audio_running || busy.value.includes(a.account_id)
 const history = (a:Account) => [...(a.state.results || [])].reverse()
@@ -597,8 +597,8 @@ onUpdated(() => {
         </section>
       </section>
       <section v-if="snapshot" v-show="tab==='settings'" id="settings-panel" role="tabpanel" aria-labelledby="tab-settings">
-        <div class="panel-intro"><p>中转网关为可选服务，手动测试无需接入。以下时间均为北京时间。</p></div>
-        <RelayHours v-if="relayMounted" ref="relay" class="relay-card" :fallback="snapshot.settings" @updated="refresh()" />
+        <div class="panel-intro"><p>服务时段可在插件内独立保存。列表中的巡检时间按北京时间显示。</p></div>
+        <RelayHours v-if="relayMounted" ref="relay" class="relay-card" @updated="refresh()" />
         <form class="settings-form" @submit.prevent="save">
           <section class="card settings-card"><div class="settings-card-header"><h2>自动巡检</h2><label class="switch"><input v-model="draft.enabled" type="checkbox" role="switch" aria-label="自动巡检" /><span>{{ draft.enabled ? '已开启' : '已关闭' }}</span></label></div><div class="settings-card-body settings-grid">
             <div class="field settings-span">
@@ -612,7 +612,7 @@ onUpdated(() => {
                 <template v-else>使用音频快检自动巡检：固定向 <b class="mono">{{ audioModel }}</b> 发送单次 0.5 秒 A1 WAV 音频（low 推理，不重试）。上游明确返回 400 不支持音频即标记降级，完整完成标记正常，其余异常不判降级。</template>
               </p>
             </div>
-            <p class="settings-note settings-span">自动巡检优先使用中转网关的开放时段。无法读取网关时，使用插件的备用巡检时段。</p>
+            <p class="settings-note settings-span">自动巡检遵循上方的时段设置；手动测试不受巡检时段限制。</p>
             <label class="field"><span>最短等待（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required aria-label="最短等待分钟" /></label><label class="field"><span>最长等待（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required aria-label="最长等待分钟" /></label>
             <label v-if="draft.inspection_mode === 'candy'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
             <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>绘图题目</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检绘图题目"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>

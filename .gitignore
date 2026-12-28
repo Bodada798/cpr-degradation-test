@@ -43,3 +43,5 @@ config.yaml
 .DS_Store
 .vscode/
 .idea/
+
+dist-hours/

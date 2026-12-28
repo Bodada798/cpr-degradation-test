@@ -175,7 +175,8 @@ async fn accounts(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
             serde_json::from_slice(&response.payload).map_err(|_| fault("账号响应格式无效"))?;
         for a in p.accounts {
             let id = a.account_id.clone();
-            let mut v = serde_json::to_value(a).map_err(|_| fault("账号响应无效"))?;
+            let mut v = json!({"account_id":id,"name":format!("账号 {}",crate::alerts::anonymous(&id)),
+                "enabled":a.enabled,"plan_type":a.plan_type});
             v["group_ids"] = json!(groups.get(&id).cloned().unwrap_or_default());
             out.push(v);
         }
@@ -194,7 +195,10 @@ async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
         let p = host
             .list_keys(KeyListRequest { cursor, limit: 200 })
             .await?;
-        all.extend(p.keys);
+        all.extend(p.keys.into_iter().map(|mut k| {
+            k.name = format!("Key {}", crate::alerts::anonymous(&k.id));
+            k
+        }));
         cursor = p.next_cursor;
         if cursor.is_none() {
             break;
@@ -229,13 +233,19 @@ fn validate_effort(v: &Value) -> Result<(), PluginFault> {
     Ok(())
 }
 
-async fn effective_inspection_window(config: &Value) -> InspectionWindow {
+async fn effective_inspection_window(
+    host: &HostClient,
+    config: &Value,
+) -> Result<InspectionWindow, PluginFault> {
+    if !crate::hours::external() {
+        return InspectionWindow::native(&crate::hours::current(host).await?);
+    }
     if let Ok(relay) = crate::relay::request(None).await
         && let Ok(window) = InspectionWindow::from_relay_hours(&relay)
     {
-        return window;
+        return Ok(window);
     }
-    InspectionWindow::from_settings(config).unwrap_or_else(|_| InspectionWindow::always_open())
+    Ok(InspectionWindow::from_settings(config).unwrap_or_else(|_| InspectionWindow::always_open()))
 }
 
 fn validate_settings(v: &Value) -> Result<(), PluginFault> {
@@ -443,7 +453,7 @@ async fn route(
             let (version, s) = get(host, "settings").await?;
             let mut settings = settings(s);
             settings.as_object_mut().unwrap().remove(SCHEDULE);
-            let window = effective_inspection_window(&settings).await;
+            let window = effective_inspection_window(host, &settings).await?;
             let now = Utc::now().timestamp_millis();
             let mut list = vec![];
             for mut a in accounts(host).await? {
@@ -481,8 +491,8 @@ async fn route(
                 "audio_sample_id": audio::SAMPLE_ID,
             }))
         }
-        ("GET", "relay-hours") => crate::relay::request(None).await,
-        ("POST", "relay-hours") => crate::relay::request(Some(body)).await,
+        ("GET", "relay-hours") => crate::hours::manage(host, None).await,
+        ("POST", "relay-hours") => crate::hours::manage(host, Some(body)).await,
         ("POST", "models") => {
             let p: ModelListResult = callback(
                 host,
@@ -1407,8 +1417,8 @@ async fn reconcile_inspection_once(
         }
     }
     drop(plan);
-    if !effective_inspection_window(&config)
-        .await
+    if !effective_inspection_window(host, &config)
+        .await?
         .is_open(Utc::now().timestamp_millis())
     {
         return Ok(());
@@ -1425,7 +1435,11 @@ async fn reconcile_inspection_once(
         {
             continue;
         }
-        if get(host, "settings").await?.0 != version {
+        if get(host, "settings").await?.0 != version
+            || !effective_inspection_window(host, &config)
+                .await?
+                .is_open(Utc::now().timestamp_millis())
+        {
             return Ok(());
         }
         let kind = match mode {
@@ -1477,8 +1491,8 @@ async fn reconcile_inspection_once(
                     if current["enabled"] != true
                         || current[SCHEDULE].as_i64() != Some(0)
                         || interval_changed(&config, &current)
-                        || !effective_inspection_window(&current)
-                            .await
+                        || !effective_inspection_window(host, &current)
+                            .await?
                             .is_open(Utc::now().timestamp_millis())
                     {
                         return Ok(());

@@ -1,6 +1,6 @@
 [package]
 name = "degradation-test"
-version = "1.1.10"
+version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -17,3 +17,6 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-pro
 
 [profile.release]
 strip = true
+
+[features]
+api-hours = []

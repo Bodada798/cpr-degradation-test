@@ -2,6 +2,7 @@
 mod alerts;
 mod audio;
 mod evaluation;
+mod hours;
 mod pelican;
 mod relay;
 mod results;
@@ -44,7 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manual_alerts = alerts.clone();
     let management = running.clone();
     let management_queue = pelican_queue.clone();
-    let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+    #[cfg(feature = "api-hours")]
+    let builder = PluginBuilder::from_json(include_bytes!("../../plugin-hours.json"))?
+        .middleware(hours::intercept)?;
+    #[cfg(not(feature = "api-hours"))]
+    let builder = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?;
+    let plugin = builder
         .management(evaluation::registration(), move |call| {
             let running = management.clone();
             let queue = management_queue.clone();
@@ -63,4 +69,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     session.run(plugin).await?;
     Ok(())
+}
+
+#[test]
+fn validates_public_manifest() {
+    assert_eq!(gateway_plugin_sdk::PROTOCOL_VERSION, 9);
+    PluginBuilder::from_json(include_bytes!("../../plugin.json")).unwrap();
+    PluginBuilder::from_json(include_bytes!("../../plugin-hours.json")).unwrap();
 }
