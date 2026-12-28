@@ -39,9 +39,12 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.1.9**，不自动继承其他发布者的实例或历史 |
-| 宿主 | Codex Proxy RS `>=3.66.1-rc.2, <4.0.0`，见 [plugin.json](plugin.json) |
-| 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.66.0/backend/apps/plugin-cli) |
+| 插件 | `community.degradation-test` · **v1.1.10**，不自动继承其他发布者的实例或历史 |
+| 宿主 | Codex Proxy RS `>=3.70.0, <4.0.0`，见 [plugin.json](plugin.json) |
+| 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.70.0/backend/apps/plugin-cli) |
+
+> [!IMPORTANT]
+> v1.1.10 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
 
 **1. 获取源码并构建前端。** 管理页依赖宿主提供的 `window.codexProxyPlugin`，不能作为独立网站使用。
 
@@ -52,7 +55,7 @@ pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 ```
 
-**2. 测试并构建后端。** [Cargo.toml](backend/Cargo.toml) 已锁定[上游 SDK 版本](https://github.com/zyycn/codex-proxy-rs/tree/6481662f93f88dc9afe699d9507b7df8c063b11c/backend/crates/gateway-plugin/sdk)，不需要另外复制 SDK 目录。
+**2. 测试并构建后端。** [Cargo.toml](backend/Cargo.toml) 已锁定[上游 SDK 版本](https://github.com/zyycn/codex-proxy-rs/tree/e110812fe1b6726459ce709ec11e7cb4f59c9643/backend/crates/gateway-plugin/sdk)，不需要另外复制 SDK 目录。
 
 ```sh
 cargo test --manifest-path backend/Cargo.toml --locked
